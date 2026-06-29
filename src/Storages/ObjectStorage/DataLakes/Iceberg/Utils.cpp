@@ -372,14 +372,14 @@ bool writeMetadataFileAndVersionHint(
         {
             /// Remove the metadata file written above, otherwise the resolver could later
             /// pick this uncommitted file as the latest version.
-            try
-            {
-                object_storage->removeObjectIfExists(StoredObject(storage_metadata_path));
-            }
-            catch (...)
-            {
-                tryLogCurrentException(__PRETTY_FUNCTION__);
-            }
+            ///
+            /// We deliberately do NOT swallow exceptions here. Returning `false` tells the caller
+            /// the write did not commit and is safe to retry; but if the removal throws, the
+            /// just-written `vN-<uuid>.metadata.json` may still be present, and a subsequent
+            /// version-hint resolution could pick it as the latest version - exactly the race this
+            /// code guards against. Fail closed by letting the exception propagate so the operation
+            /// is reported as failed instead of silently leaving uncommitted metadata behind.
+            object_storage->removeObjectIfExists(StoredObject(storage_metadata_path));
             return false;
         }
         ++i;
