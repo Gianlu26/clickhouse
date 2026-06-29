@@ -910,7 +910,9 @@ void DatabaseDataLake::dropTable( /// NOLINT
     bool purge = context_->getSettingsRef()[Setting::data_lake_delete_data_on_drop];
     catalog->dropTable(namespace_name, table_name, purge);
 
-    LOG_TRACE(log, "Dropped table {}.{} (purge={})", namespace_name, table_name, purge);
+    /// A catalog-side drop removes remote metadata and, when purge is set, can request deletion of the
+    /// underlying data. Log it at an operational level so accidental drops/purges leave an audit trail.
+    LOG_INFO(log, "Dropped table {}.{} from DataLakeCatalog (purge={})", namespace_name, table_name, purge);
 }
 
 DatabaseTablesIteratorPtr DatabaseDataLake::getTablesIterator(
