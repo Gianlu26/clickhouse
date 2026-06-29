@@ -737,6 +737,11 @@ static Poco::JSON::Object::Ptr getPartitionField(
     {
         if (!param.has_value())
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "TRUNCATE function for iceberg partitioning requires one integer parameter");
+        /// The Iceberg spec requires the truncate width to be a positive integer; otherwise we would
+        /// serialize an invalid `truncate[N]` transform that some catalogs (e.g. Glue) happily register,
+        /// leaving an unreadable table.
+        if (*param <= 0)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "TRUNCATE function for iceberg partitioning requires a positive width, got {}", *param);
         result->set(Iceberg::f_transform, fmt::format("truncate[{}]", *param));
         return result;
     }
@@ -744,6 +749,11 @@ static Poco::JSON::Object::Ptr getPartitionField(
     {
         if (!param.has_value())
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "BUCKET function for iceberg partitioning requires one integer parameter");
+        /// The Iceberg spec requires the number of buckets to be a positive integer; otherwise we would
+        /// serialize an invalid `bucket[N]` transform that some catalogs (e.g. Glue) happily register,
+        /// leaving an unreadable table.
+        if (*param <= 0)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "BUCKET function for iceberg partitioning requires a positive number of buckets, got {}", *param);
         result->set(Iceberg::f_transform, fmt::format("bucket[{}]", *param));
         return result;
     }
