@@ -1297,6 +1297,99 @@ def test_create_table_unsupported_clauses(started_cluster):
         assert "is not yet supported" in err
 
 
+def test_create_table_invalid_partition_transforms(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    namespace = "test_invalid_part_ns"
+    catalog = load_catalog_impl(started_cluster)
+
+    create_clickhouse_iceberg_database(
+        started_cluster,
+        node,
+        CATALOG_NAME,
+        additional_settings={"default_base_location": "s3://warehouse-rest/data"},
+    )
+
+    # A valid positive transform is accepted (and creates the namespace).
+    node.query(
+        f"DROP TABLE IF EXISTS {CATALOG_NAME}.`{namespace}.good` SETTINGS allow_database_iceberg=1"
+    )
+    node.query(
+        f"""
+        CREATE TABLE {CATALOG_NAME}.`{namespace}.good`
+        (
+            id Int64
+        )
+        PARTITION BY icebergBucket(8, id)
+        SETTINGS allow_database_iceberg=1;
+        """
+    )
+    assert "good" in [t[1] for t in catalog.list_tables(namespace)]
+
+    # Invalid transform parameters must be rejected before any catalog metadata is written.
+    # Otherwise CREATE TABLE could register an unreadable Iceberg table whose partition spec
+    # serializes as bucket[0], bucket[-1], or truncate[0].
+    for i, transform in enumerate(
+        ["icebergBucket(0, id)", "icebergBucket(-1, id)", "icebergTruncate(0, id)"]
+    ):
+        tbl = f"bad_{i}"
+        err = node.query_and_get_error(
+            f"CREATE TABLE {CATALOG_NAME}.`{namespace}.{tbl}` (id Int64) "
+            f"PARTITION BY {transform} SETTINGS allow_database_iceberg=1"
+        )
+        assert "requires a positive" in err, err
+        assert tbl not in [t[1] for t in catalog.list_tables(namespace)]
+
+    node.query(
+        f"DROP TABLE {CATALOG_NAME}.`{namespace}.good` SETTINGS allow_database_iceberg=1"
+    )
+
+
+def test_create_table_namespace_location(started_cluster):
+    node = started_cluster.instances["node1"]
+
+    namespace = f"test_ns_location_{uuid.uuid4().hex[:8]}"
+    catalog = load_catalog_impl(started_cluster)
+
+    create_clickhouse_iceberg_database(
+        started_cluster,
+        node,
+        CATALOG_NAME,
+        additional_settings={"default_base_location": "s3://warehouse-rest/data"},
+    )
+
+    node.query(
+        f"DROP TABLE IF EXISTS {CATALOG_NAME}.`{namespace}.first` SETTINGS allow_database_iceberg=1"
+    )
+    node.query(
+        f"""
+        CREATE TABLE {CATALOG_NAME}.`{namespace}.first`
+        (
+            id Int64
+        )
+        SETTINGS allow_database_iceberg=1;
+        """
+    )
+
+    table_location = catalog.load_table(f"{namespace}.first").location().rstrip("/")
+    ns_location = catalog.load_namespace_properties(namespace).get("location")
+
+    # The namespace default location must point at the namespace base, not at the first table's
+    # directory. Otherwise another client creating a table in the same namespace without an explicit
+    # location could be placed under the first table's path.
+    assert ns_location is not None, "namespace is missing its location property"
+    ns_location = ns_location.rstrip("/")
+    assert ns_location != table_location, (
+        f"namespace location {ns_location} must not equal the first table location {table_location}"
+    )
+    assert table_location.startswith(ns_location + "/"), (ns_location, table_location)
+    assert table_location[len(ns_location):].strip("/") == "first", (ns_location, table_location)
+
+    node.query(
+        f"DROP TABLE {CATALOG_NAME}.`{namespace}.first` SETTINGS allow_database_iceberg=1"
+    )
+
+
 def test_drop_table_purge(started_cluster):
     node = started_cluster.instances["node1"]
 
