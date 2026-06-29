@@ -1215,7 +1215,15 @@ void RestCatalog::createNamespaceIfNotExists(const String & namespace_name, cons
 void RestCatalog::createTable(const String & namespace_name, const String & table_name, const String & /*new_metadata_path*/, Poco::JSON::Object::Ptr metadata_content) const
 {
     String location = metadata_content->getValue<String>("location");
-    createNamespaceIfNotExists(namespace_name, location);
+
+    /// `location` is the table location (base/namespace/table). The namespace's default location must
+    /// point at the namespace base (base/namespace), not at this first table's directory; otherwise
+    /// later tables created in the same namespace without an explicit location could be placed under
+    /// the first table's directory. Strip the trailing table-name segment to get the namespace base.
+    String namespace_location = location;
+    if (const String table_suffix = "/" + table_name; namespace_location.ends_with(table_suffix))
+        namespace_location.resize(namespace_location.size() - table_suffix.size());
+    createNamespaceIfNotExists(namespace_name, namespace_location);
 
     const std::string endpoint = (base_url / config.prefix / NAMESPACES_ENDPOINT / encodeNamespaceForURI(namespace_name) / "tables").generic_string();
 
