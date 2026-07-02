@@ -9,6 +9,10 @@ CREATE TABLE t_parts_columns_mtime (k UInt64, a UInt64, b UInt64, c String)
     ENGINE = MergeTree ORDER BY k
     SETTINGS min_bytes_for_wide_part = 0;
 
+-- Keep the part count deterministic: without this, a background merge could collapse the
+-- four inserted parts before the queries below, changing the expected row count.
+SYSTEM STOP MERGES t_parts_columns_mtime;
+
 -- Several separate INSERTs => several wide parts. Each column is a separate file, so
 -- column_modification_time is a real per-column value.
 INSERT INTO t_parts_columns_mtime VALUES (1, 1, 1, 'x');
