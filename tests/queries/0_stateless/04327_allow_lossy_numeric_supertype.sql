@@ -48,6 +48,11 @@ SELECT toTypeName([toLowCardinality(toInt64(1)), toLowCardinality(0.)]);
 SELECT toTypeName([toLowCardinality(toInt64(1)), 0.]);
 SELECT toTypeName([toLowCardinality(toNullable(toInt64(1))), toLowCardinality(toNullable(0.))]);
 SELECT toTypeName(map('a', toLowCardinality(toInt64(1)), 'b', toLowCardinality(0.)));
+-- A bare NULL counts as a non-LowCardinality branch (the regular resolver's LowCardinality phase
+-- runs before its Nullable phase), so it drops the wrapper: Array(Nullable(Float64)), not
+-- Array(LowCardinality(Nullable(Float64))).
+SELECT toTypeName([toLowCardinality(toInt64(1)), NULL, toLowCardinality(0.)]);
+SELECT toTypeName(map('a', toLowCardinality(toInt64(1)), 'b', NULL, 'c', toLowCardinality(0.)));
 -- if/multiIf strip LowCardinality before combining branch types (their lossless path does the same),
 -- so the lossy result is plain Float64 here, matching the existing conditional behavior.
 SELECT toTypeName(if(materialize(1), toLowCardinality(toInt64(1)), toLowCardinality(0.)));

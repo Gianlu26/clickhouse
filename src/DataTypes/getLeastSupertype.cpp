@@ -976,6 +976,11 @@ DataTypePtr tryGetLossyNumericSupertype(const DataTypes & types)
     {
         if (canContainNull(*type))
             has_nullable = true;
+        /// Must run before the onlyNull() skip: the regular resolver's LowCardinality phase
+        /// precedes its Nullable phase, so a bare NULL counts as a non-LowCardinality branch
+        /// and drops the wrapper.
+        if (!typeid_cast<const DataTypeLowCardinality *>(type.get()))
+            all_low_cardinality = false;
         /// Skip NULL-only branches (a bare NULL literal is Nullable(Nothing)). The lossless
         /// resolver drops them while tracking nullability, so a normal conditional shape like
         /// multiIf(c1, NULL, c2, toDecimal64(1, 2), 0.) reaches the fallback as [Decimal, Float64]
@@ -987,8 +992,6 @@ DataTypePtr tryGetLossyNumericSupertype(const DataTypes & types)
             return nullptr;
         if (isFloat(bare_type))
             has_float = true;
-        if (!typeid_cast<const DataTypeLowCardinality *>(type.get()))
-            all_low_cardinality = false;
     }
 
     if (!has_float)
