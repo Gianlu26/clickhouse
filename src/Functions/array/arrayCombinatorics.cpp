@@ -15,6 +15,7 @@
 #include <base/defines.h>
 #include <Common/Exception.h>
 #include <Common/FunctionDocumentation.h>
+#include <Common/VectorWithMemoryTracking.h>
 
 namespace DB
 {
@@ -101,7 +102,7 @@ struct ArrayResultBuilder
         previous_array_offset = current_array_offset;
     }
 
-    void appendVariant(const IColumn & source_data, size_t source_row_begin, const std::vector<size_t> & indexes)
+    void appendVariant(const IColumn & source_data, size_t source_row_begin, const VectorWithMemoryTracking<size_t> & indexes)
     {
         for (size_t idx : indexes)
             result_data->insertFrom(source_data, source_row_begin + idx);
@@ -235,7 +236,7 @@ public:
         const auto & array_data = column_array->getData();
 
         ArrayResultBuilder builder(array_data, input_rows_count);
-        std::vector<size_t> permutation_indexes;
+        VectorWithMemoryTracking<size_t> permutation_indexes;
 
         for (size_t row = 0; row < input_rows_count; ++row)
         {
@@ -334,10 +335,10 @@ public:
         const bool k_is_unsigned = which_k.isNativeUInt();
 
         ArrayResultBuilder builder(array_data, input_rows_count);
-        std::vector<size_t> partial_indexes;
-        std::vector<size_t> partial_next_candidate;
-        std::vector<UInt8> partial_used;
-        std::vector<size_t> combination_indexes;
+        VectorWithMemoryTracking<size_t> partial_indexes;
+        VectorWithMemoryTracking<size_t> partial_next_candidate;
+        VectorWithMemoryTracking<UInt8> partial_used;
+        VectorWithMemoryTracking<size_t> combination_indexes;
 
         for (size_t row = 0; row < input_rows_count; ++row)
         {
