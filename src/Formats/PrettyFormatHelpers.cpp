@@ -111,6 +111,55 @@ String highlightDigitGroups(String source)
 }
 
 
+String replaceControlCharactersWithPictures(String source)
+{
+    /// Replace non-printable C0 control characters (0x00..0x1F) and DEL (0x7F) with the
+    /// corresponding Unicode "Control Pictures" (U+2400..U+2421), so they become visible in the
+    /// "pretty" Vertical format instead of being silently swallowed by the terminal.
+    /// Unlike C-style escape sequences (\0, \t, ...), these graphical symbols cannot be confused
+    /// with the literal characters they represent, so the backslash needs no extra escaping and
+    /// the output stays "pretty". See https://en.wikipedia.org/wiki/Control_Pictures
+
+    bool has_control_characters = false;
+    for (char c : source)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7F)
+        {
+            has_control_characters = true;
+            break;
+        }
+    }
+
+    if (!has_control_characters)
+        return source;
+
+    String result;
+    /// Every replaced byte expands to a 3-byte UTF-8 sequence.
+    result.reserve(source.size() + source.size() / 2);
+
+    for (char c : source)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7F)
+        {
+            /// The code point is U+2400 + byte for 0x00..0x1F, and U+2421 for DEL (0x7F).
+            /// All of these lie in U+2400..U+2421, whose UTF-8 encoding is 0xE2 0x90 (0x80 + low 6 bits).
+            const unsigned char code = (byte == 0x7F) ? 0x21 : byte;
+            result += static_cast<char>(0xE2);
+            result += static_cast<char>(0x90);
+            result += static_cast<char>(0x80 + code);
+        }
+        else
+        {
+            result += c;
+        }
+    }
+
+    return result;
+}
+
+
 String highlightTrailingSpaces(String source)
 {
     if (source.empty())
