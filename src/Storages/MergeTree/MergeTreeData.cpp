@@ -31,7 +31,9 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeUUID.h>
+#include <DataTypes/IDataType.h>
 #include <DataTypes/NestedUtils.h>
+#include <DataTypes/Serializations/SerializationInfo.h>
 #include <DataTypes/hasNullable.h>
 #include <Disks/SingleDiskVolume.h>
 #include <Disks/TemporaryFileOnDisk.h>
@@ -195,6 +197,9 @@ namespace CurrentMetrics
     extern const Metric FreezePartThreadsActive;
     extern const Metric FreezePartThreadsScheduled;
     extern const Metric ColumnsDescriptionsCacheSize;
+    extern const Metric ColumnsDescriptionsCacheBytes;
+    extern const Metric NamesAndTypesCacheSize;
+    extern const Metric NamesAndTypesCacheBytes;
 }
 
 
@@ -707,6 +712,9 @@ MergeTreeData::MergeTreeData(
     , merging_params(merging_params_)
     , require_part_metadata(require_part_metadata_)
     , columns_descriptions_metric_handle(CurrentMetrics::ColumnsDescriptionsCacheSize)
+    , columns_descriptions_bytes_metric_handle(CurrentMetrics::ColumnsDescriptionsCacheBytes)
+    , names_and_types_metric_handle(CurrentMetrics::NamesAndTypesCacheSize)
+    , names_and_types_bytes_metric_handle(CurrentMetrics::NamesAndTypesCacheBytes)
     , broken_part_callback(broken_part_callback_)
     , log(table_id_.getNameForLogs())
     , storage_settings(std::move(storage_settings_))
@@ -11433,11 +11441,18 @@ size_t MergeTreeData::NamesAndTypesListHash::operator()(const NamesAndTypesList 
     return hash;
 }
 
-MergeTreeData::ColumnsDescriptionCache MergeTreeData::getColumnsDescriptionForColumns(const NamesAndTypesList & columns) const
+ColumnsDescriptionCache MergeTreeData::getColumnsDescriptionForColumns(const NamesAndTypesList & columns) const
 {
     std::lock_guard lock(columns_descriptions_cache_mutex);
     if (auto it = columns_descriptions_cache.find(columns); it != columns_descriptions_cache.end())
         return it->second;
+
+    /// Build column_name_to_position map
+    auto column_name_to_position = std::make_shared<ColumnsDescriptionCache::NameToPositionMap>();
+    column_name_to_position->reserve(columns.size());
+    size_t pos = 0;
+    for (const auto & column : columns)
+        column_name_to_position->emplace(column.name, pos++);
 
     ColumnsDescriptionCache cache
     {
@@ -11445,14 +11460,32 @@ MergeTreeData::ColumnsDescriptionCache MergeTreeData::getColumnsDescriptionForCo
         .with_collected_nested = (*getSettings())[MergeTreeSetting::share_nested_offsets]
             ? std::make_shared<ColumnsDescription>(Nested::collect(columns))
             : nullptr,
+        .column_name_to_position = std::move(column_name_to_position),
     };
+
     /// Keep `with_collected_nested` only when `Nested::collect` produced a distinct list.
     /// The caller falls back to `original` when this is null, so the cache always holds
     /// exactly one ref to `original` regardless of the schema shape.
     if (cache.with_collected_nested && *cache.with_collected_nested == *cache.original)
         cache.with_collected_nested.reset();
+
+    /// Account for bytes after deduplication, so that a discarded `with_collected_nested`
+    /// (null when it duplicates `original`) is not over-counted.
+    size_t cache_bytes = 0;
+    cache_bytes += cache.original->getBytesAllocated();
+    if (cache.with_collected_nested)
+        cache_bytes += cache.with_collected_nested->getBytesAllocated();
+    cache_bytes += cache.column_name_to_position->get_allocator().getBytesAllocated();
+
     auto [_, inserted] = columns_descriptions_cache.emplace(columns, cache);
-    columns_descriptions_metric_handle.add(inserted);
+
+    if (inserted)
+    {
+        columns_descriptions_cache_size_bytes += cache_bytes;
+        columns_descriptions_metric_handle.add(1);
+        columns_descriptions_bytes_metric_handle.add(cache_bytes);
+    }
+
     return cache;
 }
 
@@ -11468,8 +11501,51 @@ void MergeTreeData::decrefColumnsDescriptionForColumns(const NamesAndTypesList &
     /// not contribute additional refs to `original`. Evict once no part holds a ref.
     if (it->second.original.use_count() == 1)
     {
+        size_t bytes_size = 0;
+        bytes_size += it->second.original->getBytesAllocated();
+        if (it->second.with_collected_nested)
+            bytes_size += it->second.with_collected_nested->getBytesAllocated();
+        bytes_size += it->second.column_name_to_position->get_allocator().getBytesAllocated();
+
+        columns_descriptions_cache_size_bytes -= bytes_size;
         columns_descriptions_cache.erase(it);
         columns_descriptions_metric_handle.sub(1);
+        columns_descriptions_bytes_metric_handle.sub(bytes_size);
+    }
+}
+
+std::shared_ptr<const NamesAndTypesList> MergeTreeData::getCachedNamesAndTypesList(NamesAndTypesList && columns) const
+{
+    std::lock_guard lock(parts_metadata_cache_mutex);
+    const auto bytes = columns.get_allocator().getBytesAllocated();
+    auto [it, inserted] = columns_list_cache.emplace(std::make_shared<const NamesAndTypesList>(std::move(columns)));
+    if (inserted)
+    {
+        columns_list_cache_size_bytes += bytes;
+        names_and_types_metric_handle.add(1);
+        names_and_types_bytes_metric_handle.add(bytes);
+    }
+    return *it;
+}
+
+void MergeTreeData::decrefNamesAndTypesListInSharedCache(const std::shared_ptr<const NamesAndTypesList> & columns) const
+{
+    std::lock_guard lock(parts_metadata_cache_mutex);
+
+    if (auto it = columns_list_cache.find(columns); it != columns_list_cache.end())
+    {
+        /// `columns` is the shared_ptr still held by the IMergeTreeDataPart that is being destroyed;
+        /// unlike `columns_description`, it is not reset before this call, so it still counts.
+        /// 1 ref in the container + 1 ref in the part being destroyed => evict once it is the last holder.
+        if (it->use_count() == 2)
+        {
+            const auto bytes = columns->get_allocator().getBytesAllocated();
+            columns_list_cache_size_bytes -= bytes;
+            names_and_types_metric_handle.sub(1);
+            names_and_types_bytes_metric_handle.sub(bytes);
+            /// The destruction of the object won't happen here, but in the destructor of the IMergeTreeDataPart.
+            columns_list_cache.erase(it);
+        }
     }
 }
 
@@ -11477,6 +11553,26 @@ size_t MergeTreeData::getColumnsDescriptionsCacheSize() const
 {
     std::lock_guard lock(columns_descriptions_cache_mutex);
     return columns_descriptions_cache.size();
+}
+
+size_t MergeTreeData::getColumnsDescriptionsCacheBytes() const
+{
+    std::lock_guard lock(columns_descriptions_cache_mutex);
+    return columns_descriptions_cache_size_bytes + columns_descriptions_cache.get_allocator().getBytesAllocated();
+}
+
+size_t MergeTreeData::getNamesAndTypesCacheSize() const
+{
+    std::lock_guard lock(parts_metadata_cache_mutex);
+    return columns_list_cache.size();
+}
+
+size_t MergeTreeData::getNamesAndTypesCacheBytes() const
+{
+    std::lock_guard lock(parts_metadata_cache_mutex);
+    return columns_list_cache_size_bytes +
+        columns_list_cache.get_allocator().getBytesAllocated() +
+        columns_list_cache.size() * sizeof(NamesAndTypesList);
 }
 
 

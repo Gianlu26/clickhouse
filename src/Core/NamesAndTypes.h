@@ -77,16 +77,21 @@ std::tuple_element_t<I, NameAndTypePair> & get(NameAndTypePair & name_and_type)
 }
 
 using NamesAndTypes = VectorWithMemoryTracking<NameAndTypePair>;
+/// Use the bytes-aware allocator so that `get_allocator().getBytesAllocated()` can report
+/// the memory used by this list (needed for the per-table caches in `MergeTreeData`).
+/// It still delegates the actual allocation to `AllocatorWithMemoryTracking`, so the
+/// memory-tracking guarantees of `ListWithMemoryTracking` are preserved.
+using NamesAndTypesListBase = std::list<NameAndTypePair, BytesAwareAllocatorWithMemoryTracking<NameAndTypePair>>;
 
-class NamesAndTypesList : public ListWithMemoryTracking<NameAndTypePair>
+class NamesAndTypesList : public NamesAndTypesListBase
 {
 public:
     NamesAndTypesList() = default;
 
-    NamesAndTypesList(std::initializer_list<NameAndTypePair> init) : ListWithMemoryTracking<NameAndTypePair>(init) {}
+    NamesAndTypesList(std::initializer_list<NameAndTypePair> init) : NamesAndTypesListBase(init) {}
 
     template <typename Iterator>
-    NamesAndTypesList(Iterator begin, Iterator end) : ListWithMemoryTracking<NameAndTypePair>(begin, end) {}
+    NamesAndTypesList(Iterator begin, Iterator end) : NamesAndTypesListBase(begin, end) {}
 
     void readText(ReadBuffer & buf, bool check_eof = true);
     void writeText(WriteBuffer & buf) const;

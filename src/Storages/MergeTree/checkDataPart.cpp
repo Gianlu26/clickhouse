@@ -353,6 +353,9 @@ static IMergeTreeDataPart::Checksums checkDataPart(
         }
     }
 
+    /// Keep the metadata snapshot alive for the whole loop: `projections_description` is a reference into it.
+    auto metadata_snapshot = data_part->storage.getInMemoryMetadataPtr(nullptr, /*bypass_metadata_cache=*/true);
+    const auto & projections_description = metadata_snapshot->projections;
     std::string broken_projections_message;
     for (const auto & [name, projection] : data_part->getProjectionParts())
     {
@@ -365,9 +368,12 @@ static IMergeTreeDataPart::Checksums checkDataPart(
         try
         {
             bool noop = false;
+
+            /// We cannot get the list of columns from a "potentially broken" projection part as it won't be loaded and initialized.
+            auto projection_columns = projections_description.get(name).metadata->getColumns().getAll();
             projection_checksums = checkDataPart(
                 projection, *data_part_storage.getProjection(projection_file),
-                projection->getColumns(), projection->getType(),
+                projection_columns, projection->getType(),
                 projection->getFileNamesWithoutChecksums(),
                 read_settings, require_checksums, is_cancelled, noop, /* throw_on_broken_projection */false);
         }

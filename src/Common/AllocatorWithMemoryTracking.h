@@ -4,6 +4,8 @@
 #include <limits>
 #include <new>
 #include <type_traits>
+#include <memory>
+#include <utility>
 
 #include <base/defines.h>
 
@@ -84,3 +86,87 @@ constexpr bool operator!=(const AllocatorWithMemoryTracking <T> &, const Allocat
 {
     return false;
 }
+
+
+/// This allocator allows to track memory usage of containers of arbitrary types.
+/// The usage is simple: container.get_allocator().getBytesAllocated()
+template <typename T>
+struct BytesAwareAllocatorWithMemoryTracking
+{
+    using value_type = T;
+    using propagate_on_container_swap = std::true_type;
+    using propagate_on_container_copy_assignment = std::false_type;
+    using propagate_on_container_move_assignment = std::true_type;
+    using is_always_equal = std::false_type;
+
+    template <typename U>
+    struct rebind
+    {
+        using other = BytesAwareAllocatorWithMemoryTracking<U>;
+    };
+
+    BytesAwareAllocatorWithMemoryTracking() = default;
+    BytesAwareAllocatorWithMemoryTracking(const BytesAwareAllocatorWithMemoryTracking&) = default;
+    BytesAwareAllocatorWithMemoryTracking& operator=(const BytesAwareAllocatorWithMemoryTracking&) = default;
+
+    /// A moved-from allocator must stay usable (the container may keep using it), so leave it
+    /// with a fresh, empty counter instead of a null pointer.
+    BytesAwareAllocatorWithMemoryTracking(BytesAwareAllocatorWithMemoryTracking && other) noexcept
+        : bytes_allocated(std::exchange(other.bytes_allocated, std::make_shared<size_t>(0)))
+    {
+    }
+
+    BytesAwareAllocatorWithMemoryTracking& operator=(BytesAwareAllocatorWithMemoryTracking && other) noexcept
+    {
+        bytes_allocated = std::exchange(other.bytes_allocated, std::make_shared<size_t>(0));
+        return *this;
+    }
+
+    /// Rebinding converting constructor required by the allocator interface; it must stay
+    /// non-explicit and share the counter so rebound node allocators track the same container.
+    /// NOLINTNEXTLINE(google-explicit-constructor)
+    template <typename U>
+    BytesAwareAllocatorWithMemoryTracking(const BytesAwareAllocatorWithMemoryTracking<U>& other) /// NOLINT
+        : bytes_allocated(other.bytes_allocated) {}
+
+    T* allocate(size_t n)
+    {
+        /// Increment only after a successful allocation so the counter does not drift upward
+        /// when the underlying allocation throws.
+        T * result = AllocatorWithMemoryTracking<T>().allocate(n);
+        *bytes_allocated += n * sizeof(T);
+        return result;
+    }
+
+    void deallocate(T * p, size_t n)
+    {
+        *bytes_allocated -= n * sizeof(T);
+        AllocatorWithMemoryTracking<T>().deallocate(p, n);
+    }
+
+    /// NOLINTNEXTLINE
+    BytesAwareAllocatorWithMemoryTracking<T> select_on_container_copy_construction() const
+    {
+        /// A copied container allocates its own nodes through the returned allocator, so the
+        /// copy must start with a fresh (zero) counter and accumulate exactly its own bytes.
+        /// Sharing `bytes_allocated` would make the source and the copy double-count into the
+        /// same counter; copying the current value would over-count once the copy re-allocates.
+        return BytesAwareAllocatorWithMemoryTracking<T>();
+    }
+
+    size_t getBytesAllocated() const
+    {
+        return *bytes_allocated;
+    }
+
+    template <typename U>
+    bool operator==(const BytesAwareAllocatorWithMemoryTracking<U>& other) const
+    {
+        return bytes_allocated == other.bytes_allocated;
+    }
+
+    /// The counter is held by `shared_ptr` so that all allocator instances the container creates
+    /// internally (copies, and rebound node allocators produced via `rebind`) share one counter
+    /// and report the container's total byte usage through any of them.
+    std::shared_ptr<size_t> bytes_allocated = std::make_shared<size_t>(0);
+};
