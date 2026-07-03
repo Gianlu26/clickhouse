@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
-# min/max reject a Variant nested inside Array/Map. The "illegal type" error must point at
-# allow_lossy_numeric_supertype when enabling it would turn the nested Variant into a numeric
-# supertype, and must stay silent when the setting cannot help.
+# min/max/argMin/argMax and their combinators reject a Variant (top-level or nested inside
+# Array/Map). The "illegal type" error must point at allow_lossy_numeric_supertype when enabling
+# it would turn the Variant into a numeric supertype, and must stay silent when the setting cannot
+# help. argMin/argMax check the compared value argument; the *ArgMin/*ArgMax combinators check the
+# trailing key argument.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -23,11 +25,20 @@ $CH -q "SELECT sum(if(materialize(1), toDecimal64(1, 2), 0.))" 2>&1 | has_hint
 $CH -q "SELECT avg(multiIf(materialize(1), toInt64(1), 0.))" 2>&1 | has_hint
 $CH -q "SELECT min(map('a', toDecimal64(1, 2), 'b', 0.))" 2>&1 | has_hint
 $CH -q "SELECT min(map(toDecimal64(1, 2), 1, 0., 2))" 2>&1 | has_hint
+# argMin/argMax check the compared value argument, top-level or nested in an Array via forEachChild.
+$CH -q "SELECT argMin(1, if(materialize(1), toDecimal64(1, 2), 0.))" 2>&1 | has_hint
+$CH -q "SELECT argMax(1, multiIf(materialize(1), toInt64(1), 0.))" 2>&1 | has_hint
+$CH -q "SELECT argMin(1, [if(materialize(1), toDecimal64(1, 2), 0.)])" 2>&1 | has_hint
+# The *ArgMin/*ArgMax combinators check the trailing key argument.
+$CH -q "SELECT sumArgMin(materialize(toInt64(1)), if(materialize(1), toDecimal64(1, 2), 0.))" 2>&1 | has_hint
 
 # Hint absent (0): the setting cannot help. An integer-only set (no float) stays a Variant; a
 # non-numeric branch is not numeric; and composite branches resolve to a top-level Variant of the
 # composites (Variant(Array, Array), not Array(Variant)), which the lossy fallback cannot re-resolve.
 $CH -q "SELECT sum(if(materialize(toUInt8(1)), toInt64(1), toUInt64(2)))" 2>&1 | has_hint
+# Integer-only Variant on argMax and an *ArgMax combinator: still ILLEGAL_TYPE, but no setting hint.
+$CH -q "SELECT argMax(1, if(materialize(toUInt8(1)), toInt64(1), toUInt64(2)))" 2>&1 | has_hint
+$CH -q "SELECT avgArgMax(materialize(toInt64(1)), if(materialize(toUInt8(1)), toInt64(1), toUInt64(2)))" 2>&1 | has_hint
 $CH -q "SELECT min([toInt64(1), 'str'::String])" 2>&1 | has_hint
 $CH -q "SELECT min([toInt64(1), toUInt64(2)])" 2>&1 | has_hint
 $CH -q "SELECT min(if(materialize(1), [toDecimal64(1, 2)], [0.]))" 2>&1 | has_hint
