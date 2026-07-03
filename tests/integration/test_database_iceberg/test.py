@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 import requests
 import pytz
+from minio import Minio
 from pyiceberg.catalog import load_catalog
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
