@@ -16,6 +16,7 @@
 #include <Processors/IProcessor.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/Optimizations/QueryPlanOptimizationSettings.h>
+#include <Processors/QueryPlan/PartsSplitter.h>
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
 #include <QueryPipeline/QueryPipeline.h>
 #include <QueryPipeline/SizeLimits.h>
@@ -28,6 +29,7 @@
 
 #include <Columns/ColumnSparse.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 #include <Common/formatReadable.h>
 #include <Common/quoteString.h>
 #include <Common/Stopwatch.h>
@@ -44,6 +46,7 @@ namespace Setting
     extern const SettingsBool allow_experimental_analyzer;
     extern const SettingsBool use_skip_indexes;
     extern const SettingsBool use_skip_indexes_if_final;
+    extern const SettingsBool use_skip_indexes_if_final_exact_mode;
     extern const SettingsBool use_skip_indexes_for_disjunctions;
     extern const SettingsString ignore_data_skipping_indices;
     extern const SettingsString force_data_skipping_indices;
@@ -346,6 +349,7 @@ bool tryEstimateEmpirical(
     const ReadFromMergeTree::AnalysisResult & analysis,
     const RangesInDataParts & saved_parts,
     std::vector<UInt8> * surviving_marks,
+    bool apply_final_pk_expand,
     ContextPtr context)
 {
     const auto & data = read_step->getMergeTreeData();
@@ -364,6 +368,10 @@ bool tryEstimateEmpirical(
     UInt64 total_data_granules = 0;
     UInt64 skipped_data_granules = 0;
     Stopwatch watch;
+
+    /// Under FINAL (exact mode) we feed the surviving ranges through the engine's PrimaryKeyExpand
+    /// pass, so we record which baseline marks the candidate keeps, per part, alongside the counts
+    RangesInDataParts surviving_parts;
 
     /// The whole-part scan is not the normal read pipeline, so enforce the query's
     /// read limits explicitly (max_execution_time is handled by the process-list element)
@@ -391,6 +399,9 @@ bool tryEstimateEmpirical(
 
         const auto & part_index_granularity = part->index_granularity;
         const size_t total_marks = part_index_granularity->getMarksCountWithoutFinal();
+
+        /// Baseline marks the candidate keeps in this part (only collected for the FINAL expansion)
+        std::vector<size_t> final_surviving_marks;
 
         std::vector<bool> in_baseline(part->getMarksCount(), false);
         for (const auto & range : mark_ranges)
@@ -471,6 +482,8 @@ bool tryEstimateEmpirical(
                 else if (surviving_marks)
                     for (size_t pos : window_baseline_marks)
                         (*surviving_marks)[pos] = 1;
+                else if (apply_final_pk_expand)
+                    final_surviving_marks.insert(final_surviving_marks.end(), window_baseline_marks.begin(), window_baseline_marks.end());
             };
 
             auto on_mark_finished = [&]
@@ -481,6 +494,8 @@ bool tryEstimateEmpirical(
                     ++baseline_marks_in_window;
                     if (surviving_marks)
                         window_baseline_marks.push_back(baseline_mark_pos++);
+                    else if (apply_final_pk_expand)
+                        window_baseline_marks.push_back(current_mark);
                 }
 
                 if (data_granules_in_window >= skip_index_granularity)
@@ -541,13 +556,49 @@ bool tryEstimateEmpirical(
         for (const auto & read_range : read_ranges)
             if (!scan_range(read_range))
                 return false;
+
+        if (apply_final_pk_expand)
+        {
+            /// Merge the surviving marks into ranges; carry the baseline (post-PK) ranges as the
+            /// snapshot the expansion pass needs. Empty surviving ranges still matter: this part can
+            /// be re-included if its PK values intersect a surviving range in another part.
+            MarkRanges survivor_ranges;
+            for (size_t m : final_surviving_marks)
+            {
+                if (!survivor_ranges.empty() && survivor_ranges.back().end == m)
+                    survivor_ranges.back().end = m + 1;
+                else
+                    survivor_ranges.push_back(MarkRange{m, m + 1});
+            }
+            RangesInDataPart entry(part);
+            entry.ranges = std::move(survivor_ranges);
+            entry.ranges_snapshot_after_pk_analysis = mark_ranges;
+            surviving_parts.push_back(std::move(entry));
+        }
     }
 
     if (total_data_granules == 0)
         return false;
 
-    result.skip_ratio = static_cast<double>(skipped_data_granules) / static_cast<double>(total_data_granules);
-    result.estimated_marks = total_data_granules - skipped_data_granules;
+    UInt64 estimated_marks = total_data_granules - skipped_data_granules;
+    if (apply_final_pk_expand)
+    {
+        /// Mirror the real read: the candidate's per-granule selection is widened by PrimaryKeyExpand
+        /// so the FINAL merge stays correct. Reuse the engine's own pass instead of reimplementing it.
+        const auto & metadata = storage_snapshot->metadata;
+        RangesInDataParts expanded = findPKRangesForFinalAfterSkipIndex(
+            metadata->getPrimaryKey(), metadata->getSortingKey(), surviving_parts, getLogger("WhatIfIndexEstimator"));
+
+        UInt64 expanded_marks = 0;
+        for (const auto & expanded_part : expanded)
+            expanded_marks += expanded_part.getMarksCount();
+
+        /// The expansion can only re-add baseline marks, never read past the baseline the query already scans
+        estimated_marks = std::clamp<UInt64>(expanded_marks, total_data_granules - skipped_data_granules, total_data_granules);
+    }
+
+    result.skip_ratio = static_cast<double>(total_data_granules - estimated_marks) / static_cast<double>(total_data_granules);
+    result.estimated_marks = estimated_marks;
     result.estimate_source = "empirical";
     result.empirical_status = WhatIfIndexEstimator::IndexResult::Ok;
     result.sampled_parts = analysis.selected_parts;
@@ -565,6 +616,8 @@ WhatIfIndexEstimator::IndexResult evaluateIndex(
     const RangesInDataParts & saved_parts,
     const WhatIfSettings & settings,
     std::vector<UInt8> * surviving_marks,
+    bool query_with_final,
+    bool final_exact_mode,
     ContextPtr context)
 {
     const auto & data = read_step->getMergeTreeData();
@@ -693,15 +746,27 @@ WhatIfIndexEstimator::IndexResult evaluateIndex(
 
     result.status = WhatIfIndexEstimator::IndexResult::Applicable;
 
+    /// Under FINAL only the empirical path (with the PrimaryKeyExpand pass) models the real read;
+    /// the statistical fallback is not FINAL-aware, so don't let it produce a misleading number
+    const bool apply_final_pk_expand = query_with_final && final_exact_mode;
+
     if (settings.empirical)
     {
-        if (tryEstimateEmpirical(result, index_helper, condition, read_step, analysis, saved_parts, surviving_marks, context))
+        if (tryEstimateEmpirical(result, index_helper, condition, read_step, analysis, saved_parts, surviving_marks, apply_final_pk_expand, context))
             return result;
         result.empirical_status = WhatIfIndexEstimator::IndexResult::Unsupported;
     }
     else
     {
         result.empirical_status = WhatIfIndexEstimator::IndexResult::Disabled;
+    }
+
+    if (query_with_final)
+    {
+        result.status = WhatIfIndexEstimator::IndexResult::NotApplicable;
+        result.not_applicable_reason = "EXPLAIN WHATIF under FINAL needs empirical estimation, which is unavailable "
+                                       "for this index or query (the statistical path does not model the FINAL merge)";
+        return result;
     }
 
     if (tryEstimateWithStatistics(result, index_helper, read_step, analysis, saved_parts, predicate, context))
@@ -779,14 +844,15 @@ WhatIfIndexEstimator::Result WhatIfIndexEstimator::run(
     auto * read_step = read_steps[0];
     const auto & data = read_step->getMergeTreeData();
 
-    /// TODO(yariks5s): FINAL prevents skip indexes from pruning granules (the merge needs every
-    /// granule), so a hypothetical index can't help. Report not_applicable
     const bool query_with_final = read_step->isQueryWithFinal();
 
     /// Mirror a real read's skip-index state, use_skip_indexes, off under FINAL unless use_skip_indexes_if_final
     const auto & effective_settings = plan_context->getSettingsRef();
     const bool effective_use_skip_indexes = effective_settings[Setting::use_skip_indexes]
         && !(query_with_final && !effective_settings[Setting::use_skip_indexes_if_final]);
+
+    /// Under FINAL with exact mode the empirical pass widens its selection through PrimaryKeyExpand
+    const bool final_exact_mode = effective_settings[Setting::use_skip_indexes_if_final_exact_mode];
 
     /// force_data_skipping_indices only matters when skip indexes are actually on
     NameSet forced_indices;
@@ -875,14 +941,14 @@ WhatIfIndexEstimator::Result WhatIfIndexEstimator::run(
 
     for (const auto & index_desc : hypo_indexes)
     {
-        if (query_with_final)
+        if (query_with_final && !effective_settings[Setting::use_skip_indexes_if_final])
         {
+            /// Real reads do not use skip indexes under FINAL here, so a hypothetical one cannot help
             IndexResult r;
             r.index_name = index_desc.name;
             r.index_type = index_desc.type;
             r.status = IndexResult::NotApplicable;
-            r.not_applicable_reason = "EXPLAIN WHATIF cannot accurately model skip-index pruning under FINAL "
-                                      "(PrimaryKeyExpand may re-include granules selected by skip indexes)";
+            r.not_applicable_reason = "Skip indexes are not used under FINAL (use_skip_indexes_if_final = 0)";
             result.index_results.push_back(std::move(r));
             continue;
         }
@@ -891,7 +957,8 @@ WhatIfIndexEstimator::Result WhatIfIndexEstimator::run(
         if (want_combined)
             surviving_marks.assign(result.baseline_marks, 0);
         auto index_result = evaluateIndex(
-            index_desc, read_step, analysis, baseline_parts, settings, want_combined ? &surviving_marks : nullptr, plan_context);
+            index_desc, read_step, analysis, baseline_parts, settings,
+            want_combined ? &surviving_marks : nullptr, query_with_final, final_exact_mode, plan_context);
 
         /// push empirically-evaluated candidates in a per-mark survival set we can intersect
         if (want_combined && index_result.status == IndexResult::Applicable && index_result.estimate_source == "empirical")
