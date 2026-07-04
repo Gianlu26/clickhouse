@@ -12,6 +12,7 @@
 namespace Poco::Util
 {
 class AbstractConfiguration;
+class OptionSet;
 }
 
 namespace DB
@@ -67,6 +68,8 @@ struct ServerSettings
     SERVER_SETTINGS_SUPPORTED_TYPES(ServerSettings, DECLARE_SETTING_SUBSCRIPT_OPERATOR)
 
     void dumpToSystemServerSettingsColumns(ServerSettingColumnsParams & params) const;
+
+    static void addToProgramOptions(Poco::Util::OptionSet & options);
 
     /// Some server settings can be changed without a restart (e.g. memory and cache limits, thread pool sizes).
     /// When this happens, the live value held by the component diverges from the value stored in `*this`,
