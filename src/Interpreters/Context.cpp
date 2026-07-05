@@ -1282,6 +1282,7 @@ ContextData::ContextData(const ContextData &o) :
     access(o.access),
     need_recalculate_access(o.need_recalculate_access),
     current_database(o.current_database),
+    current_table_prefix(o.current_table_prefix),
     can_use_query_result_cache(o.can_use_query_result_cache),
     settings(std::make_unique<Settings>(*o.settings)),
     progress_callback(o.progress_callback),
@@ -1424,7 +1425,7 @@ const RefreshSet & Context::getRefreshSet() const { return shared->refresh_set; 
 
 String Context::resolveDatabase(const String & database_name) const
 {
-    String res = database_name.empty() ? getCurrentDatabase() : database_name;
+    String res = database_name.empty() ? getCurrentDatabase().database : database_name;
     if (res.empty())
         throw Exception(ErrorCodes::UNKNOWN_DATABASE, "Default database is not selected");
     return res;
@@ -2084,7 +2085,7 @@ void Context::setUser(const UUID & user_id_, const std::vector<UUID> & external_
 
     /// It's optional to specify the DEFAULT DATABASE in the user's definition.
     if (!database.empty())
-        setCurrentDatabaseWithLock(database, lock);
+        setCurrentDatabaseWithLock(database, /*table_prefix*/ {}, lock);
 }
 
 std::shared_ptr<const User> Context::getUser() const
@@ -2918,7 +2919,7 @@ static bool findIdentifier(const ASTFunction * function)
 StoragePtr Context::executeTableFunction(const ASTPtr & table_expression, const ASTSelectQuery * select_query_hint)
 {
     ASTFunction * function = assert_cast<ASTFunction *>(table_expression.get());
-    String database_name = getCurrentDatabase();
+    String database_name = getCurrentDatabase().database;
     String table_name = function->name;
 
     if (function->isCompoundName())
@@ -3439,10 +3440,10 @@ std::shared_ptr<const SettingsConstraintsAndProfileIDs> Context::getSettingsCons
     return getSettingsConstraintsAndCurrentProfilesWithLock();
 }
 
-String Context::getCurrentDatabase() const
+CurrentDatabaseInfo Context::getCurrentDatabase() const
 {
     SharedLockGuard lock(mutex);
-    return current_database;
+    return {current_database, current_table_prefix};
 }
 
 
@@ -3469,20 +3470,23 @@ void Context::setCurrentDatabaseNameInGlobalContext(const String & name)
     current_database = name;
 }
 
-void Context::setCurrentDatabaseWithLock(const String & name, const std::lock_guard<ContextSharedMutex> &)
+void Context::setCurrentDatabaseWithLock(const String & name, const String & table_prefix, const std::lock_guard<ContextSharedMutex> &)
 {
     if (name.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Database name cannot be empty");
 
     DatabaseCatalog::instance().assertDatabaseExists(name);
     current_database = name;
+    /// The namespace prefix (USE db.namespace) is tied to the database it was selected with,
+    /// so every database change updates the (database, prefix) pair as a unit.
+    current_table_prefix = table_prefix;
     need_recalculate_access = true;
 }
 
-void Context::setCurrentDatabase(const String & name)
+void Context::setCurrentDatabase(const String & name, const String & table_prefix)
 {
     std::lock_guard lock(mutex);
-    setCurrentDatabaseWithLock(name, lock);
+    setCurrentDatabaseWithLock(name, table_prefix, lock);
 }
 
 void Context::setCurrentDatabaseUnchecked(const String & name)
@@ -3492,6 +3496,7 @@ void Context::setCurrentDatabaseUnchecked(const String & name)
 
     std::lock_guard lock(mutex);
     current_database = name;
+    current_table_prefix.clear();
     need_recalculate_access = true;
 }
 
@@ -7659,6 +7664,10 @@ StorageID Context::resolveStorageIDImpl(StorageID storage_id, StorageNamespace w
             return StorageID::createEmpty();
         }
         storage_id.database_name = current_database;
+        /// Under `USE db.namespace` (DataLakeCatalog databases) unqualified table names resolve
+        /// within the selected namespace: tables in such databases are named `namespace.table`.
+        if (!current_table_prefix.empty())
+            storage_id.table_name = current_table_prefix + "." + storage_id.table_name;
         /// NOTE There is no guarantees that table actually exists in database.
         return storage_id;
     }

@@ -1304,3 +1304,386 @@ def test_iceberg_file_progress_callback(started_cluster):
         f"`IcebergIterator::next` did not invoke the file-progress callback "
         f"(regression of PR #105413 wiring)."
     )
+
+
+def test_database_priority_over_namespace(started_cluster):
+    """
+    Test that database.table interpretation takes priority over namespace.table.
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_priority_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "priority_table"
+
+    catalog = load_catalog_impl(started_cluster)
+
+    catalog.create_namespace(namespace)
+    iceberg_table = create_table(catalog, namespace, table_name)
+
+    data = [generate_record() for _ in range(5)]
+    df = pa.Table.from_pylist(data)
+    iceberg_table.append(df)
+
+    # create the DataLakeCatalog database
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    # create a regular database with the same name as the namespace
+    node.query(f"DROP DATABASE IF EXISTS `{namespace}`")
+    node.query(f"CREATE DATABASE `{namespace}`")
+    
+    # create a table with the same name in the regular database (3 rows)
+    node.query(f"CREATE TABLE `{namespace}`.{table_name} (id UInt64) ENGINE = Memory")
+    node.query(f"INSERT INTO `{namespace}`.{table_name} VALUES (1), (2), (3)")
+
+    # When in the DataLakeCatalog database, querying namespace.table should resolve
+    # to the regular database (db.table takes priority)
+    count = int(node.query(f"USE {CATALOG_NAME}; SELECT count() FROM {namespace}.{table_name}"))
+    assert count == 3, f"Expected 3 rows from regular database, got {count}"
+
+    # To access the iceberg table, use backticks
+    count_iceberg = int(node.query(f"USE {CATALOG_NAME}; SELECT count() FROM `{namespace}.{table_name}`"))
+    assert count_iceberg == 5, f"Expected 5 rows from iceberg table, got {count_iceberg}"
+
+    node.query(f"DROP DATABASE IF EXISTS `{namespace}`")
+
+
+def test_use_database_with_namespace(started_cluster):
+    """
+    Test USE db.namespace syntax for DataLakeCatalog databases
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_use_ns_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "use_test_table"
+
+    catalog = load_catalog_impl(started_cluster)
+
+    catalog.create_namespace(namespace)
+    iceberg_table = create_table(catalog, namespace, table_name)
+
+    data = [generate_record() for _ in range(5)]
+    df = pa.Table.from_pylist(data)
+    iceberg_table.append(df)
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    # Test USE db.namespace syntax - after this, short table names get namespace prefix
+    count = int(node.query(f"USE {CATALOG_NAME}.{namespace}; SELECT count() FROM {table_name}"))
+    assert count == 5, f"Expected 5 rows after USE db.namespace, got {count}"
+
+    # Verify we can also use the full path
+    count_full = int(node.query(f"SELECT count() FROM {CATALOG_NAME}.{namespace}.{table_name}"))
+    assert count_full == 5, f"Expected 5 rows with full path, got {count_full}"
+
+    # check that prefix is cleared when switching to regular db
+    _, error = node.query_and_get_answer_with_error(f"USE {CATALOG_NAME}.{namespace}; USE default; SELECT 1 FROM {table_name}")
+    assert "UNKNOWN_TABLE" in error or "doesn't exist" in error, f"Expected UNKNOWN_TABLE error, got: {error}"
+
+    # Test USE catalog (without prefix) and then query with namespace.table
+    count_ns = int(node.query(f"USE {CATALOG_NAME}; SELECT count() FROM {namespace}.{table_name}"))
+    assert count_ns == 5, f"Expected 5 rows with namespace.table after USE catalog, got {count_ns}"
+
+
+def test_three_part_identifier(started_cluster):
+    """
+    Test 3-part compound identifier syntax: db.namespace.table
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_three_part_identifier_{uuid.uuid4().hex[:8]}"
+    table_name = f"{test_ref}_table"
+    namespace = f"{test_ref}_ns"  # Single-level namespace
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+
+    table = create_table(catalog, namespace, table_name)
+
+    num_rows = 5
+    data = [generate_record() for _ in range(num_rows)]
+    df = pa.Table.from_pylist(data)
+    table.append(df)
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    # This should work the same as demo.`namespace.table`
+    count_3part = int(node.query(f"SELECT count() FROM {CATALOG_NAME}.{namespace}.{table_name}"))
+    assert count_3part == num_rows, f"Expected {num_rows} rows, got {count_3part}"
+
+    # compare with backtick syntax - should give same result
+    count_backtick = int(node.query(f"SELECT count() FROM {CATALOG_NAME}.`{namespace}.{table_name}`"))
+    assert count_3part == count_backtick, "3-part and backtick syntax should return same results"
+
+    # EXISTS TABLE with 3-part identifier
+    exists_result = node.query(f"EXISTS TABLE {CATALOG_NAME}.{namespace}.{table_name}").strip()
+    assert exists_result == "1", f"EXISTS TABLE should return 1, got {exists_result}"
+
+    # DESCRIBE with 3-part identifier
+    desc_3part = node.query(f"DESCRIBE {CATALOG_NAME}.{namespace}.{table_name}")
+    desc_backtick = node.query(f"DESCRIBE {CATALOG_NAME}.`{namespace}.{table_name}`")
+    assert desc_3part == desc_backtick, "DESCRIBE output should match between syntaxes"
+
+    # SHOW CREATE TABLE with 3-part identifier
+    show_create_3part = node.query(f"SHOW CREATE TABLE {CATALOG_NAME}.{namespace}.{table_name}")
+    show_create_backtick = node.query(f"SHOW CREATE TABLE {CATALOG_NAME}.`{namespace}.{table_name}`")
+    assert show_create_3part == show_create_backtick, "SHOW CREATE TABLE output should match between syntaxes"
+
+    # non-existent table with 3-part identifier
+    try:
+        node.query(f"SELECT * FROM {CATALOG_NAME}.{namespace}.nonexistent_table")
+        assert False, "Should have raised exception for non-existent table"
+    except Exception as e:
+        assert "doesn't exist" in str(e) or "UNKNOWN_TABLE" in str(e)
+
+
+def test_multi_level_namespace(started_cluster):
+    """
+    Test N-part compound identifier syntax with multiple namespace levels: db.ns1.ns2.table
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_multi_ns_{uuid.uuid4().hex[:8]}"
+    table_name = f"{test_ref}_table"
+    ns_level1 = f"{test_ref}_l1"
+    ns_level2 = f"{test_ref}_l2"
+    multi_namespace = f"{ns_level1}.{ns_level2}"  # Two-level namespace
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(multi_namespace)
+
+    table = create_table(catalog, multi_namespace, table_name)
+
+    num_rows = 5
+    data = [generate_record() for _ in range(num_rows)]
+    df = pa.Table.from_pylist(data)
+    table.append(df)
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    # 4-part identifier SELECT (db.ns1.ns2.table)
+    count_4part = int(node.query(f"SELECT count() FROM {CATALOG_NAME}.{ns_level1}.{ns_level2}.{table_name}"))
+    assert count_4part == num_rows, f"Expected {num_rows} rows, got {count_4part}"
+
+    # compare with backtick syntax - should give same result
+    count_backtick = int(node.query(f"SELECT count() FROM {CATALOG_NAME}.`{multi_namespace}.{table_name}`"))
+    assert count_4part == count_backtick, "4-part and backtick syntax should return same results"
+
+    # EXISTS TABLE with 4-part identifier
+    exists_result = node.query(f"EXISTS TABLE {CATALOG_NAME}.{ns_level1}.{ns_level2}.{table_name}").strip()
+    assert exists_result == "1", f"EXISTS TABLE should return 1, got {exists_result}"
+
+    # DESCRIBE with 4-part identifier
+    desc_4part = node.query(f"DESCRIBE {CATALOG_NAME}.{ns_level1}.{ns_level2}.{table_name}")
+    desc_backtick = node.query(f"DESCRIBE {CATALOG_NAME}.`{multi_namespace}.{table_name}`")
+    assert desc_4part == desc_backtick, "DESCRIBE output should match between syntaxes"
+
+    # SHOW CREATE TABLE with 4-part identifier
+    show_create_4part = node.query(f"SHOW CREATE TABLE {CATALOG_NAME}.{ns_level1}.{ns_level2}.{table_name}")
+    show_create_backtick = node.query(f"SHOW CREATE TABLE {CATALOG_NAME}.`{multi_namespace}.{table_name}`")
+    assert show_create_4part == show_create_backtick, "SHOW CREATE TABLE output should match between syntaxes"
+
+    # non-existent table with 4-part identifier
+    try:
+        node.query(f"SELECT * FROM {CATALOG_NAME}.{ns_level1}.{ns_level2}.nonexistent_table")
+        assert False, "Should have raised exception for non-existent table"
+    except Exception as e:
+        assert "doesn't exist" in str(e) or "UNKNOWN_TABLE" in str(e)
+
+
+def test_namespace_prefix_in_non_select_queries(started_cluster):
+    """
+    Bare table names under USE db.namespace must work beyond SELECT:
+    EXISTS/DESCRIBE/SHOW CREATE resolve through Context::resolveStorageID.
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_resolve_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "resolve_test_table"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    iceberg_table = create_table(catalog, namespace, table_name)
+
+    data = [generate_record() for _ in range(3)]
+    iceberg_table.append(pa.Table.from_pylist(data))
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    use = f"USE {CATALOG_NAME}.{namespace}; "
+    assert node.query(use + f"EXISTS TABLE {table_name}").strip() == "1"
+
+    describe = node.query(use + f"DESCRIBE TABLE {table_name}")
+    assert "id" in describe and "data" in describe, f"DESCRIBE failed: {describe}"
+
+    show_create = node.query(use + f"SHOW CREATE TABLE {table_name}")
+    assert f"`{namespace}.{table_name}`" in show_create, f"SHOW CREATE failed: {show_create}"
+
+
+def test_namespace_prefix_query_cache_isolation(started_cluster):
+    """
+    The same unqualified query under different USE db.namespace prefixes must not
+    share query cache entries (the prefix is part of the cache key).
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_qcache_{uuid.uuid4().hex[:8]}"
+    ns_1 = f"ns1_{test_ref}"
+    ns_2 = f"ns2_{test_ref}"
+    table_name = "qcache_test_table"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(ns_1)
+    catalog.create_namespace(ns_2)
+
+    table_1 = create_table(catalog, ns_1, table_name)
+    table_2 = create_table(catalog, ns_2, table_name)
+
+    table_1.append(pa.Table.from_pylist([generate_record() for _ in range(2)]))
+    table_2.append(pa.Table.from_pylist([generate_record() for _ in range(5)]))
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    query = f"SELECT count() FROM {table_name} SETTINGS use_query_cache = 1"
+    count_1 = int(node.query(f"USE {CATALOG_NAME}.{ns_1}; {query}"))
+    count_2 = int(node.query(f"USE {CATALOG_NAME}.{ns_2}; {query}"))
+    assert count_1 == 2, f"Expected 2 rows in {ns_1}, got {count_1}"
+    assert count_2 == 5, f"Expected 5 rows in {ns_2} (cache must not leak across namespaces), got {count_2}"
+
+
+def test_namespace_prefix_grants(started_cluster):
+    """
+    GRANT on a bare table name under USE db.namespace must target the
+    namespace-qualified table that SELECT resolves to.
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_grant_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "grant_test_table"
+    user = f"user_{test_ref}"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    create_table(catalog, namespace, table_name)
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    node.query(f"DROP USER IF EXISTS {user}")
+    node.query(f"CREATE USER {user}")
+    try:
+        node.query(f"USE {CATALOG_NAME}.{namespace}; GRANT SELECT ON {table_name} TO {user}")
+        grants = node.query(f"SHOW GRANTS FOR {user}")
+        assert (
+            f"`{namespace}.{table_name}`" in grants
+        ), f"grant is not namespace-qualified: {grants}"
+
+        # A whole-database grant under the prefix scopes to the namespace.
+        node.query(f"USE {CATALOG_NAME}.{namespace}; GRANT INSERT ON * TO {user}")
+        grants = node.query(f"SHOW GRANTS FOR {user}")
+        assert (
+            f"`{namespace}.`*" in grants
+        ), f"any-table grant is not namespace-scoped: {grants}"
+    finally:
+        node.query(f"DROP USER IF EXISTS {user}")
+
+
+def test_namespace_prefix_create_view(started_cluster):
+    """
+    CREATE VIEW under USE db.namespace must store the SELECT with the
+    namespace-qualified table name.
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_view_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "view_src_table"
+    view = f"default.v_{test_ref}"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    iceberg_table = create_table(catalog, namespace, table_name)
+    iceberg_table.append(pa.Table.from_pylist([generate_record() for _ in range(4)]))
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    node.query(f"DROP VIEW IF EXISTS {view}")
+    try:
+        node.query(
+            f"USE {CATALOG_NAME}.{namespace}; CREATE VIEW {view} AS SELECT * FROM {table_name}"
+        )
+        show_create = node.query(f"SHOW CREATE TABLE {view}")
+        assert (
+            f"`{namespace}.{table_name}`" in show_create
+        ), f"view definition is not namespace-qualified: {show_create}"
+
+        count = int(node.query(f"SELECT count() FROM {view}"))
+        assert count == 4, f"expected 4 rows through the view, got {count}"
+    finally:
+        node.query(f"DROP VIEW IF EXISTS {view}")
+
+
+def test_namespace_prefix_distributed_join(started_cluster):
+    """
+    A bare table name in the JOIN section of a query shipped to remote servers
+    must keep the namespace prefix (remote servers have no session prefix).
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_dist_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "dist_join_table"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    iceberg_table = create_table(catalog, namespace, table_name)
+    iceberg_table.append(pa.Table.from_pylist([generate_record() for _ in range(3)]))
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    # 127.0.0.2 forces the query through the remote path on the same server.
+    count = int(
+        node.query(
+            f"USE {CATALOG_NAME}.{namespace}; "
+            f"SELECT count() FROM remote('127.0.0.2', system.one) AS o CROSS JOIN {table_name} AS r"
+        )
+    )
+    assert count == 3, f"expected 3 rows via distributed JOIN, got {count}"
+
+
+def test_namespace_prefix_row_policies(started_cluster):
+    """
+    CREATE/SHOW/DROP ROW POLICY on a bare table name under USE db.namespace must
+    target the namespace-qualified table, like SELECT does.
+    """
+    node = started_cluster.instances["node1"]
+
+    test_ref = f"test_ns_policy_{uuid.uuid4().hex[:8]}"
+    namespace = f"ns_{test_ref}"
+    table_name = "policy_test_table"
+    policy = f"pol_{test_ref}"
+
+    catalog = load_catalog_impl(started_cluster)
+    catalog.create_namespace(namespace)
+    create_table(catalog, namespace, table_name)
+
+    create_clickhouse_iceberg_database(started_cluster, node, CATALOG_NAME)
+
+    use = f"USE {CATALOG_NAME}.{namespace}; "
+    node.query(use + f"CREATE ROW POLICY {policy} ON {table_name} USING 1 TO ALL")
+    try:
+        show_create = node.query(
+            use + f"SHOW CREATE ROW POLICY {policy} ON {table_name}"
+        )
+        assert (
+            f"`{namespace}.{table_name}`" in show_create
+        ), f"policy target is not namespace-qualified: {show_create}"
+
+        policies = node.query(use + f"SHOW ROW POLICIES ON {table_name}")
+        assert policy in policies, f"policy not listed for the namespaced table: {policies}"
+    finally:
+        node.query(use + f"DROP ROW POLICY IF EXISTS {policy} ON {table_name}")
+    remaining = node.query(f"SHOW ROW POLICIES ON {CATALOG_NAME}.`{namespace}.{table_name}`")
+    assert policy not in remaining, f"policy not dropped: {remaining}"
