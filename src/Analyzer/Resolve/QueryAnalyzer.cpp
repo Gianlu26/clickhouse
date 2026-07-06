@@ -2631,6 +2631,19 @@ ProjectionNames QueryAnalyzer::resolveMatcher(QueryTreeNodePtr & matcher_node, I
                 if (node_projection_names.size() != 1)
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "Matcher node expected 1 projection name. Actual: {}", node_projection_names.size());
 
+                /// An APPLY transformer builds its result through resolveFunction/resolveLambda
+                /// directly, bypassing the applyGroupByUseNullsToExpression call that
+                /// resolveExpressionNode applies to plain columns and REPLACE results. When the
+                /// APPLY result is itself a GROUP BY key under group_by_use_nulls (e.g.
+                /// `* APPLY isNull` with GROUPING SETS keyed on the first projection), it must be
+                /// wrapped Nullable to match the post-rollup runtime type. Without this the
+                /// analyzer types it non-Nullable while execution yields Nullable(...), and a
+                /// consuming aggregate bad-casts the column. Aggregate/grouping APPLYs are
+                /// excluded (their arguments use pre-aggregation types, handled post-aggregation
+                /// by the Rollup/Cube/GroupingSets transforms), mirroring the pre-transform loop.
+                if (execute_apply_transformer && !has_aggregate_or_grouping_apply_transformer)
+                    applyGroupByUseNullsToExpression(node, scope);
+
                 result_projection_names.back() = std::move(node_projection_names[0]);
                 node_to_projection_name.emplace(node, result_projection_names.back());
                 node_projection_names.clear();

@@ -95,3 +95,19 @@ SELECT '-- REPLACE reference in ORDER BY under CUBE ---';
 SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY c WITH CUBE ORDER BY c;
 SELECT '-- REPLACE with toTypeName in ORDER BY (bot reproducer) ---';
 SELECT * REPLACE (toTypeName(c) AS c) FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)) ORDER BY c;
+
+-- A non-aggregate APPLY transformer builds its result via resolveFunction /
+-- resolveLambda, bypassing the group_by_use_nulls Nullable wrapping that plain
+-- columns and REPLACE results receive. When the APPLY result is itself a GROUP BY
+-- key (e.g. `* APPLY isNull` with GROUPING SETS keyed on the first projection), it
+-- must still be wrapped Nullable so its analyzer type matches the post-rollup
+-- runtime type. Otherwise a consuming aggregate bad-casts the runtime Nullable
+-- column against the non-Nullable analyzer type (#91119, AST fuzzer STID 1499-2fa0).
+SELECT '-- non-aggregate APPLY result as GROUPING SETS key is Nullable ---';
+SELECT toTypeName(*) FROM (SELECT * APPLY isNull FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
+SELECT '-- minSimpleState over APPLY-result grouping key (crashed before fix) ---';
+SELECT minSimpleState(*) FROM (SELECT * APPLY isNull FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
+SELECT '-- DISTINCT * APPLY isNull, GROUPING SETS, minSimpleState (fuzzer shape) ---';
+SELECT minSimpleState(*) FROM (SELECT DISTINCT * APPLY isNull FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
+SELECT '-- lambda-form APPLY result as grouping key is Nullable ---';
+SELECT toTypeName(*) FROM (SELECT * APPLY x -> x + 1 FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
