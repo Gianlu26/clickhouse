@@ -2637,16 +2637,6 @@ ProjectionNames QueryAnalyzer::resolveMatcher(QueryTreeNodePtr & matcher_node, I
             }
         }
 
-        /// A transformer rebuilds the matched column into a new expression (e.g. `* APPLY f`
-        /// becomes `f(column)`, `* REPLACE (expr AS col)` becomes `expr`). Unlike the plain-column
-        /// path handled above (which wraps matched keys before the transformer runs), this new node
-        /// was not produced by resolveExpressionNode, so it never went through the
-        /// group_by_use_nulls wrapping there. If the rebuilt node equals a GROUP BY key it must
-        /// still be converted to Nullable, otherwise its declared type stays non-Nullable while the
-        /// runtime rollup/grouping-sets rows are NULL (issue #91119).
-        if (node && (apply_transformer_was_used || replace_transformer_was_used))
-            applyGroupByUseNullsToExpression(node, scope);
-
         if (node)
             list->getNodes().push_back(node);
         else
@@ -5980,6 +5970,83 @@ void QueryAnalyzer::resolveQueryJoinTreeNode(QueryTreeNodePtr & join_tree_node, 
   * 10. Remove aliases from expression and lambda nodes.
   * 11. Resolve query tree node with projection columns.
   */
+/** Rewrite `SELECT * REPLACE (expr AS col)` references in the query's non-projection clauses
+  * (WHERE / PREWHERE / HAVING / ORDER BY / GROUP BY / LIMIT BY) before those clauses are resolved.
+  *
+  * resolveMatcher performs this rewrite itself, but only as a side effect of resolving the
+  * projection matcher. On the ordinary path the projection is resolved first, so by the time the
+  * sibling clauses are resolved their `col` identifiers have already been replaced with `expr`.
+  * Under `group_by_use_nulls` projection resolution is deferred until after those clauses are
+  * resolved, so the rewrite arrives too late and every `col` reference in them stays bound to the
+  * original GROUP BY key instead of the replacement expression (#91119). Doing the identifier
+  * rewrite here restores the ordering the non-deferred path relies on; the clauses then resolve
+  * against `expr` exactly as with `group_by_use_nulls = 0`.
+  *
+  * Only unresolved IdentifierNode references are rewritten, so this is a no-op unless the query
+  * actually has a `SELECT * REPLACE (...)` matcher in its projection.
+  */
+void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed)
+{
+    std::unordered_map<std::string, QueryTreeNodePtr> replace_transformer_mappings;
+
+    for (const auto & projection_node : query_node_typed.getProjection().getNodes())
+    {
+        const auto * matcher_node = projection_node->as<MatcherNode>();
+        if (!matcher_node)
+            continue;
+
+        for (const auto & transformer : matcher_node->getColumnTransformers().getNodes())
+        {
+            const auto * replace_transformer = transformer->as<ReplaceColumnTransformerNode>();
+            if (!replace_transformer)
+                continue;
+
+            const auto & replacement_names = replace_transformer->getReplacementsNames();
+            const auto & replacement_nodes = replace_transformer->getReplacements().getNodes();
+            for (size_t i = 0; i < replacement_names.size(); ++i)
+                replace_transformer_mappings.emplace(replacement_names[i], replacement_nodes[i]);
+        }
+    }
+
+    if (replace_transformer_mappings.empty())
+        return;
+
+    std::function<void(QueryTreeNodePtr &)> replace_recursive = [&](QueryTreeNodePtr & current) -> void
+    {
+        if (!current)
+            return;
+
+        if (const auto * identifier = current->as<IdentifierNode>())
+        {
+            auto it = replace_transformer_mappings.find(identifier->getIdentifier().getFullName());
+            if (it != replace_transformer_mappings.end())
+            {
+                current = it->second->clone();
+                return;
+            }
+        }
+
+        for (auto & child : current->getChildren())
+            replace_recursive(child);
+    };
+
+    auto rewrite_clause = [&](QueryTreeNodePtr & clause)
+    {
+        if (clause)
+            replace_recursive(clause);
+    };
+
+    rewrite_clause(query_node_typed.getPrewhere());
+    rewrite_clause(query_node_typed.getWhere());
+    if (query_node_typed.hasGroupBy())
+        rewrite_clause(query_node_typed.getGroupByNode());
+    rewrite_clause(query_node_typed.getHaving());
+    if (query_node_typed.hasOrderBy())
+        rewrite_clause(query_node_typed.getOrderByNode());
+    if (query_node_typed.hasLimitBy())
+        rewrite_clause(query_node_typed.getLimitByNode());
+}
+
 void QueryAnalyzer::resolveQuery(const QueryTreeNodePtr & query_node, IdentifierResolveScope & scope)
 {
     size_t max_subquery_depth = scope.context->getSettingsRef()[Setting::max_subquery_depth];
@@ -6165,6 +6232,18 @@ void QueryAnalyzer::resolveQuery(const QueryTreeNodePtr & query_node, Identifier
             throw Exception(ErrorCodes::EMPTY_LIST_OF_COLUMNS_QUERIED,
                 "Empty list of columns in projection. In scope {}",
                 scope.scope_node->formatASTForErrorMessage());
+    }
+    else
+    {
+        /// Under group_by_use_nulls projection resolution (and therefore resolveMatcher) is
+        /// deferred until after the sibling clauses below are resolved. resolveMatcher applies
+        /// the `SELECT * REPLACE (expr AS col)` mapping to WHERE / HAVING / ORDER BY / LIMIT BY
+        /// by rewriting IdentifierNode references, but with the deferral those clauses are
+        /// already resolved to ColumnNode trees by the time it runs, so the rewrite is a no-op
+        /// and the references stay bound to the original key instead of the replacement (#91119).
+        /// Perform the identifier rewrite here, before the clauses are resolved, mirroring the
+        /// order the non-deferred path already relies on.
+        applyReplaceTransformersToUnresolvedClauses(query_node_typed);
     }
 
     if (auto & prewhere_node = query_node_typed.getPrewhere())

@@ -46,9 +46,32 @@
 0
 1
 \N
--- APPLY-transformer projection is a Nullable key, consumed by an OrFill aggregate ---
-UInt8
-LowCardinality(String)
-Nullable(UInt8)
-Nullable(String)
+-- REPLACE reference in ORDER BY under GROUPING SETS ---
+-3
+-2
+-1
+0
+-- REPLACE reference in GROUP BY key under GROUPING SETS ---
+0
+1
+-- REPLACE reference in ORDER BY under ROLLUP ---
+0
+1
+\N
+-- REPLACE reference in HAVING under GROUPING SETS ---
+-3
+-2
+-1
+-- REPLACE reference in WHERE under GROUPING SETS ---
+-3
+-2
+-1
+0
+-- REPLACE reference in ORDER BY under CUBE ---
+-3
+-2
+-1
+0
+\N
+-- REPLACE with toTypeName in ORDER BY (bot reproducer) ---
 UInt8

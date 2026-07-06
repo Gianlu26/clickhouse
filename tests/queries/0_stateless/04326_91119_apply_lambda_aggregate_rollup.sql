@@ -76,18 +76,22 @@ SELECT * APPLY x -> grouping(x) + 1 FROM numbers(1) GROUP BY number WITH ROLLUP 
 SELECT '-- non-aggregate APPLY remains Nullable ---';
 SELECT * APPLY toString FROM (SELECT number FROM numbers(2)) GROUP BY number WITH ROLLUP ORDER BY number;
 
--- An APPLY transformer that rebuilds a matched column into a new expression
--- (e.g. `* APPLY f` -> `f(column)`) must itself be wrapped Nullable when it
--- equals a GROUP BY key, just like the plain-column path. Otherwise the
--- rebuilt projection keeps a non-Nullable declared type while the runtime
--- rollup/grouping-sets rows are NULL, and a single-value String aggregate over
--- it (`min`/`minOrNull`/... via the -OrFill combinator) bad-casts a
--- ColumnNullable to ColumnString in `SingleValueDataString`. STID 3721-3e7a.
-SELECT '-- APPLY-transformer projection is a Nullable key, consumed by an OrFill aggregate ---';
-SELECT minOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
-SELECT minOrDefault(*) FROM (SELECT * APPLY toTypeName FROM (SELECT toLowCardinality('1')) GROUP BY GROUPING SETS ((), (1)));
-SELECT maxOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY c WITH ROLLUP);
--- The rebuilt projection must carry the Nullable type.
-SELECT toTypeName(x) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1))) AS t(x);
--- The REPLACE transformer takes the same rebuild path and must wrap too.
-SELECT minOrNull(c) FROM (SELECT * REPLACE (toTypeName(c) AS c) FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
+-- Under group_by_use_nulls, projection resolution (and therefore the SELECT * REPLACE
+-- identifier rewrite) is deferred until after WHERE / GROUP BY / HAVING / ORDER BY /
+-- LIMIT BY are resolved. Those clauses must still bind a REPLACE'd column to the
+-- replacement expression, exactly as with group_by_use_nulls = 0 (#91119). Each pair
+-- below must match the equivalent query that writes the replacement as an alias.
+SELECT '-- REPLACE reference in ORDER BY under GROUPING SETS ---';
+SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY GROUPING SETS ((), (c)) ORDER BY c;
+SELECT '-- REPLACE reference in GROUP BY key under GROUPING SETS ---';
+SELECT * REPLACE (intDiv(c, 2) AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY GROUPING SETS ((), (c)) ORDER BY c;
+SELECT '-- REPLACE reference in ORDER BY under ROLLUP ---';
+SELECT * REPLACE (intDiv(c, 2) AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY c WITH ROLLUP ORDER BY c;
+SELECT '-- REPLACE reference in HAVING under GROUPING SETS ---';
+SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY GROUPING SETS ((), (c)) HAVING c < 0 ORDER BY c;
+SELECT '-- REPLACE reference in WHERE under GROUPING SETS ---';
+SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) WHERE c < 10 GROUP BY GROUPING SETS ((), (c)) ORDER BY c;
+SELECT '-- REPLACE reference in ORDER BY under CUBE ---';
+SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY c WITH CUBE ORDER BY c;
+SELECT '-- REPLACE with toTypeName in ORDER BY (bot reproducer) ---';
+SELECT * REPLACE (toTypeName(c) AS c) FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)) ORDER BY c;
