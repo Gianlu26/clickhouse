@@ -28,8 +28,9 @@ void ReplicatedMergeTreeMutationEntry::writeText(WriteBuffer & out) const
     out << "\n";
 
     out << "alter version: ";
-    out << alter_version;
+    out << alter_version << "\n";
 
+    out << "author: " << escape << author;
 }
 
 void ReplicatedMergeTreeMutationEntry::readText(ReadBuffer & in)
@@ -58,6 +59,9 @@ void ReplicatedMergeTreeMutationEntry::readText(ReadBuffer & in)
     commands.readText(in, false);
     if (checkString("\nalter version: ", in))
         in >> alter_version;
+
+    if (checkString("\nauthor: ", in))
+        readEscapedStringUntilEOL(author, in);
 }
 
 String ReplicatedMergeTreeMutationEntry::toString() const

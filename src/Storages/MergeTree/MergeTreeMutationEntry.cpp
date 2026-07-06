@@ -48,13 +48,14 @@ UInt64 MergeTreeMutationEntry::parseFileName(const String & file_name_)
                     file_name_);
 }
 
-MergeTreeMutationEntry::MergeTreeMutationEntry(MutationCommands commands_, DiskPtr disk_, const String & path_prefix_, UInt64 tmp_number,
-                                               const TransactionID & tid_, const WriteSettings & settings)
+MergeTreeMutationEntry::MergeTreeMutationEntry(MutationCommands commands_, DiskPtr disk_, const String & path_prefix_, const String & author_,
+                                               UInt64 tmp_number, const TransactionID & tid_, const WriteSettings & settings)
     : create_time(time(nullptr))
     , commands(std::make_shared<MutationCommands>(std::move(commands_)))
     , disk(std::move(disk_))
     , path_prefix(path_prefix_)
     , file_name("tmp_mutation_" + toString(tmp_number) + ".txt")
+    , author(author_)
     , is_temp(true)
     , tid(tid_)
 {
@@ -76,6 +77,9 @@ MergeTreeMutationEntry::MergeTreeMutationEntry(MutationCommands commands_, DiskP
             TransactionID::write(tid, *out);
             *out << "\n";
         }
+
+        *out << "author: " << escape << author << "\n";
+
         out->finalize();
         out->sync();
     }
@@ -139,20 +143,31 @@ MergeTreeMutationEntry::MergeTreeMutationEntry(DiskPtr disk_, const String & pat
     commands->readText(*buf, false);
     *buf >> "\n";
 
-    if (buf->eof())
+    if (checkString("tid: ", *buf))
+    {
+        tid = TransactionID::read(*buf);
+        *buf >> "\n";
+    }
+    else
     {
         tid = Tx::NonTransactionalTID;
         csn = Tx::NonTransactionalCSN;
     }
-    else
-    {
-        *buf >> "tid: ";
-        tid = TransactionID::read(*buf);
-        *buf >> "\n";
 
-        if (!buf->eof())
+    while (!buf->eof())
+    {
+        if (checkString("author: ", *buf))
         {
-            *buf >> "csn: " >> csn >> "\n";
+            readEscapedStringUntilEOL(author, *buf);
+            *buf >> "\n";
+        }
+        else if (checkString("csn: ", *buf))
+        {
+            *buf >> csn >> "\n";
+        }
+        else
+        {
+            break;
         }
     }
 
