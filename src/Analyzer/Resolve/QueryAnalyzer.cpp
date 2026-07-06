@@ -2637,6 +2637,16 @@ ProjectionNames QueryAnalyzer::resolveMatcher(QueryTreeNodePtr & matcher_node, I
             }
         }
 
+        /// A transformer rebuilds the matched column into a new expression (e.g. `* APPLY f`
+        /// becomes `f(column)`, `* REPLACE (expr AS col)` becomes `expr`). Unlike the plain-column
+        /// path handled above (which wraps matched keys before the transformer runs), this new node
+        /// was not produced by resolveExpressionNode, so it never went through the
+        /// group_by_use_nulls wrapping there. If the rebuilt node equals a GROUP BY key it must
+        /// still be converted to Nullable, otherwise its declared type stays non-Nullable while the
+        /// runtime rollup/grouping-sets rows are NULL (issue #91119).
+        if (node && (apply_transformer_was_used || replace_transformer_was_used))
+            applyGroupByUseNullsToExpression(node, scope);
+
         if (node)
             list->getNodes().push_back(node);
         else

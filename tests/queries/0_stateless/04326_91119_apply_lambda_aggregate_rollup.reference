@@ -46,3 +46,9 @@
 0
 1
 \N
+-- APPLY-transformer projection is a Nullable key, consumed by an OrFill aggregate ---
+UInt8
+LowCardinality(String)
+Nullable(UInt8)
+Nullable(String)
+UInt8

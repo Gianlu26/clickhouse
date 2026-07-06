@@ -75,3 +75,19 @@ SELECT * APPLY x -> grouping(x) + 1 FROM numbers(1) GROUP BY number WITH ROLLUP 
 -- argument path and not a blanket disable.
 SELECT '-- non-aggregate APPLY remains Nullable ---';
 SELECT * APPLY toString FROM (SELECT number FROM numbers(2)) GROUP BY number WITH ROLLUP ORDER BY number;
+
+-- An APPLY transformer that rebuilds a matched column into a new expression
+-- (e.g. `* APPLY f` -> `f(column)`) must itself be wrapped Nullable when it
+-- equals a GROUP BY key, just like the plain-column path. Otherwise the
+-- rebuilt projection keeps a non-Nullable declared type while the runtime
+-- rollup/grouping-sets rows are NULL, and a single-value String aggregate over
+-- it (`min`/`minOrNull`/... via the -OrFill combinator) bad-casts a
+-- ColumnNullable to ColumnString in `SingleValueDataString`. STID 3721-3e7a.
+SELECT '-- APPLY-transformer projection is a Nullable key, consumed by an OrFill aggregate ---';
+SELECT minOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
+SELECT minOrDefault(*) FROM (SELECT * APPLY toTypeName FROM (SELECT toLowCardinality('1')) GROUP BY GROUPING SETS ((), (1)));
+SELECT maxOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY c WITH ROLLUP);
+-- The rebuilt projection must carry the Nullable type.
+SELECT toTypeName(x) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1))) AS t(x);
+-- The REPLACE transformer takes the same rebuild path and must wrap too.
+SELECT minOrNull(c) FROM (SELECT * REPLACE (toTypeName(c) AS c) FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
