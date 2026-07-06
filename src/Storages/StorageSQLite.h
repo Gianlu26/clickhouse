@@ -8,6 +8,9 @@
 
 #include <sqlite3.h>
 
+#include <atomic>
+#include <mutex>
+
 namespace Poco
 {
 class Logger;
@@ -29,7 +32,8 @@ public:
         const ColumnsDescription & columns_,
         const ConstraintsDescription & constraints_,
         const String & comment,
-        ContextPtr context_);
+        ContextPtr context_,
+        bool generated_columns_reclassification_pending_);
 
     std::string getName() const override { return "SQLite"; }
 
@@ -48,6 +52,11 @@ public:
 
     SinkToStoragePtr write(const ASTPtr & query, const StorageMetadataPtr & /*metadata_snapshot*/, ContextPtr context, bool async_insert) override;
 
+    /// Repair the pending generated-column classification before the interpreters freeze the query's metadata
+    /// snapshot (this hook is called right before `getInMemoryMetadataPtr`), so even the first query after the
+    /// database file becomes reachable - including an `INSERT` - is planned against the corrected metadata.
+    void updateExternalDynamicMetadataIfExists(ContextPtr query_context) override;
+
     static ColumnsDescription getTableStructureFromData(
         const SQLitePtr & sqlite_db_,
         const TableNameOrQuery & table_or_query);
@@ -55,11 +64,24 @@ public:
 private:
     friend class SQLiteSink; /// for write_context
 
+    /// Re-derive the generated-column classification from the remote schema on the first successful open,
+    /// when it could not be applied at construction time because the database file was unavailable. Runs at
+    /// most once. See the constructor and `generated_columns_reclassification_pending`.
+    void reclassifyGeneratedColumnsFromRemote(ContextPtr query_context);
+
     TableNameOrQuery remote_table_or_query;
     String database_path;
     SQLitePtr sqlite_db;
     LoggerPtr log;
     ContextPtr write_context;
+
+    /// True while the generated-column classification of an explicitly declared column list still has to be
+    /// re-derived from the remote schema because the database file or table schema was unavailable when the
+    /// storage was constructed. It is repaired lazily once the remote schema is observed, from
+    /// `updateExternalDynamicMetadataIfExists` (before the query's metadata snapshot is taken) and, as a fallback,
+    /// from `read`/`write`.
+    std::atomic<bool> generated_columns_reclassification_pending{false};
+    std::mutex reclassify_mutex;
 };
 
 }
