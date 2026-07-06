@@ -23,6 +23,9 @@
 #include <Interpreters/SharedDatabaseCatalog.h>
 #endif
 #include <Parsers/ASTInsertQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Planner/Utils.h>
 #include <Processors/QueryPlan/ParallelReplicasLocalPlan.h>
 #include <Processors/QueryPlan/QueryPlan.h>
@@ -584,6 +587,30 @@ static ContextMutablePtr updateContextForParallelReplicas(const LoggerPtr & logg
             logger,
             "Disabling 'parallel_replicas_support_projection'. Currently, it's not supported for queries with parallel replicas over distributed tables");
         context_mutable->setSetting("parallel_replicas_support_projection", Field{false});
+    }
+
+    if (settings[Setting::max_execution_time_leaf].totalMicroseconds() > 0)
+    {
+        /// Replace 'max_execution_time' of this sub-query with 'max_execution_time_leaf' and 'timeout_overflow_mode'
+        /// with 'timeout_overflow_mode_leaf'
+        context_mutable->setSetting("max_execution_time", static_cast<Field>(settings[Setting::max_execution_time_leaf]));
+        context_mutable->setSetting("timeout_overflow_mode", static_cast<Field>(settings[Setting::timeout_overflow_mode_leaf]));
+
+        /// The substitution above only affects remote replicas: each of them builds its own 'QueryStatus'
+        /// from the settings shipped with the sub-query, so 'max_execution_time_leaf' is enforced there.
+        /// The local replica, however, executes inside the initiator's pipeline and shares the initiator's
+        /// 'QueryStatus', whose limits come from the original (outer) query and are not bounded by the leaf
+        /// timeout. As a result, with a local plan the leaf reading would not be limited by
+        /// 'max_execution_time_leaf' at all. To make the setting effective, disable the local plan so that
+        /// all leaf reading happens on remote replicas where the leaf timeout is honored.
+        if (settings[Setting::parallel_replicas_local_plan])
+        {
+            LOG_TRACE(
+                logger,
+                "Disabling 'parallel_replicas_local_plan' because 'max_execution_time_leaf' is set: the local "
+                "replica shares the initiator's query status and cannot be bounded by the leaf timeout separately");
+            context_mutable->setSetting("parallel_replicas_local_plan", Field{false});
+        }
     }
 
     return context_mutable;
@@ -1297,6 +1324,38 @@ LocalPlanParallelReplicasInfo dropReadFromRemoteInPlan(QueryPlan & query_plan)
     return {};
 }
 
+/// Remove only 'max_execution_time' and 'timeout_overflow_mode' from a query-text SETTINGS clause that is about to
+/// be sent to a remote replica. 'updateContextForParallelReplicas' substitutes 'max_execution_time_leaf' /
+/// 'timeout_overflow_mode_leaf' into 'max_execution_time' / 'timeout_overflow_mode' in the context that travels
+/// with the sub-query; a query text carrying the original (outer) values would re-apply them on top of the context
+/// on the remote replica and defeat the leaf timeout. Every other query-level setting is intentionally left in the
+/// query text: the remote replica relies on them (e.g. 'max_block_size'), and - unlike the SELECT path, where
+/// 'rewriteSelectQuery' strips the whole clause - the INSERT SELECT sub-query does not re-ship every setting via
+/// the context, so stripping the whole clause would drop such settings on the remote replica.
+static void removeLeafOverriddenTimeoutSettings(ASTSetQuery & set_query)
+{
+    set_query.changes.removeSetting("max_execution_time");
+    set_query.changes.removeSetting("timeout_overflow_mode");
+    std::erase(set_query.default_settings, "max_execution_time");
+    std::erase(set_query.default_settings, "timeout_overflow_mode");
+}
+
+/// Apply the removal above to the top-level SETTINGS of a SELECT sub-query (recursing through UNION members only),
+/// so the per-subquery SETTINGS are preserved.
+static void removeLeafOverriddenTimeoutSettings(const ASTPtr & ast)
+{
+    if (const auto * union_query = ast->as<ASTSelectWithUnionQuery>())
+    {
+        for (const auto & child : union_query->list_of_selects->children)
+            removeLeafOverriddenTimeoutSettings(child);
+    }
+    else if (const auto * select_query = ast->as<ASTSelectQuery>())
+    {
+        if (auto settings_ast = select_query->settings())
+            removeLeafOverriddenTimeoutSettings(settings_ast->as<ASTSetQuery &>());
+    }
+}
+
 std::optional<QueryPipeline> executeInsertSelectWithParallelReplicas(
     const ASTInsertQuery & query_ast,
     const ContextPtr & context,
@@ -1353,9 +1412,19 @@ std::optional<QueryPipeline> executeInsertSelectWithParallelReplicas(
         const auto & query_tree = analyzer.getQueryTree();
         auto select_ast = query_tree->toAST();
 
+        /// Drop 'max_execution_time' / 'timeout_overflow_mode' from the query text so that the leaf values shipped
+        /// with 'new_context' are authoritative on the remote replica; otherwise the original outer values in the
+        /// query text would override them. Other settings are left in the query text so the remote replica still
+        /// receives them (see 'removeLeafOverriddenTimeoutSettings').
+        removeLeafOverriddenTimeoutSettings(select_ast);
+
         auto new_query_ast = query_ast.clone();
         auto * insert_ast = new_query_ast->as<ASTInsertQuery>();
         insert_ast->select = std::move(select_ast);
+
+        /// The same for settings placed on the INSERT itself ('INSERT INTO ... SETTINGS ... SELECT ...').
+        if (insert_ast->settings_ast)
+            removeLeafOverriddenTimeoutSettings(insert_ast->settings_ast->as<ASTSetQuery &>());
 
         WriteBufferFromOwnString buf;
         IAST::FormatSettings ast_format_settings(
