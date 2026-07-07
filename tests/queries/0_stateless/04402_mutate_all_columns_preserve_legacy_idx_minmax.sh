@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
-# Tags: no-replicated-database, no-shared-merge-tree, no-object-storage, no-random-merge-tree-settings
+# Tags: no-fasttest, no-replicated-database, no-shared-merge-tree, no-object-storage, no-random-merge-tree-settings
+#
+# `no-fasttest`: this test does local-disk part-file surgery (renames the
+# on-disk index file in the detached part dir) like other fixture-surgery
+# tests (e.g. 02864_restore_table_with_broken_part). The Fast test macOS
+# (arm_darwin) environment does not reliably expose that layout, so the rename
+# cannot run there. The bug is disk-layer independent and is fully covered by
+# the sanitizer stateless jobs.
 #
 # `no-object-storage` / `no-shared-merge-tree` / `no-replicated-database`: this
 # test renames real on-disk index files in the local part directory and relies
