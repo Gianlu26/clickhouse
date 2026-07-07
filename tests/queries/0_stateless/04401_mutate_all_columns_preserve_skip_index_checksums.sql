@@ -33,4 +33,8 @@ SELECT secondary_indices_compressed_bytes > 0 FROM system.parts WHERE table = 't
 -- Their checksums must be in checksums.txt, otherwise CHECK TABLE fails.
 CHECK TABLE t_skip_idx_checksums SETTINGS check_query_single_value_result = 0;
 
+-- The preserved index must still be usable: it should prune granules.
+SELECT count() > 0 FROM (EXPLAIN indexes = 1 SELECT count() FROM t_skip_idx_checksums WHERE k = 42) WHERE explain ILIKE '%mm_k%';
+SELECT count() FROM t_skip_idx_checksums WHERE k = 42;
+
 DROP TABLE t_skip_idx_checksums;
