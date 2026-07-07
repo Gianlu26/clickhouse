@@ -138,3 +138,7 @@ Tuple(Nullable(UInt64), UInt64)
 -- REPLACE ((c * 10) AS c) matches c: HAVING sees the replacement under both settings ---
 20
 20
+-- qualified t1.* REPLACE (0 AS c) with c only in t2: HAVING keeps c bound to t2.c under ROLLUP ---
+6
+6
+-- * REPLACE (0 AS m) with m MATERIALIZED (hidden from *): HAVING m stays bound to source under ROLLUP ---

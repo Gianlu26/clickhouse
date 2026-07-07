@@ -196,3 +196,29 @@ SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c W
 SELECT '-- REPLACE ((c * 10) AS c) matches c: HAVING sees the replacement under both settings ---';
 SELECT * REPLACE ((c * 10) AS c) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING c > 15 ORDER BY c NULLS LAST SETTINGS group_by_use_nulls = 0;
 SELECT * REPLACE ((c * 10) AS c) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING c > 15 ORDER BY c NULLS LAST SETTINGS group_by_use_nulls = 1;
+
+-- The produced-name set the deferred rewrite gates on must be computed PER MATCHER exactly as
+-- resolveMatcher selects source columns: it must respect the matcher qualifier and the
+-- asterisk column-kind settings, not a scope-wide union gated only by isMatchingColumn (which
+-- ignores the qualifier). Otherwise a qualified matcher `t1.* REPLACE (0 AS c)`, where `c`
+-- exists only in another in-scope table, would register `c -> 0` on the deferred path though
+-- `t1.*` never produces `c`, silently rewriting `HAVING c > 0` to `HAVING 0 > 0` under
+-- group_by_use_nulls = 1 while the non-deferred path keeps `c` bound to `t2.c`. Both settings
+-- must agree now (#91119).
+SELECT '-- qualified t1.* REPLACE (0 AS c) with c only in t2: HAVING keeps c bound to t2.c under ROLLUP ---';
+SELECT count() FROM (SELECT t1.* REPLACE (0 AS c) FROM (SELECT number AS a FROM numbers(3)) t1, (SELECT number AS c FROM numbers(3)) t2 GROUP BY t1.a, t2.c WITH ROLLUP HAVING c > 0 SETTINGS group_by_use_nulls = 0);
+SELECT count() FROM (SELECT t1.* REPLACE (0 AS c) FROM (SELECT number AS a FROM numbers(3)) t1, (SELECT number AS c FROM numbers(3)) t2 GROUP BY t1.a, t2.c WITH ROLLUP HAVING c > 0 SETTINGS group_by_use_nulls = 1);
+
+-- The produced-name set must also honor the asterisk column-kind rules: a MATERIALIZED column
+-- is hidden from `*` (asterisk_include_materialized_columns = 0 by default), so `* REPLACE (0 AS m)`
+-- does not produce `m` and `HAVING m > 0` stays bound to the (non-grouped, non-aggregated)
+-- materialized column, which the non-deferred path rejects with NOT_AN_AGGREGATE. A scope-wide
+-- name set built from GetColumnsOptions::All would instead register `m -> 0` and silently accept
+-- the query under group_by_use_nulls = 1. Both settings must reject it now (#91119).
+DROP TABLE IF EXISTS t_04326_matview;
+CREATE TABLE t_04326_matview (a UInt64, m UInt64 MATERIALIZED a + 100) ENGINE = MergeTree ORDER BY a;
+INSERT INTO t_04326_matview (a) VALUES (1), (2), (3);
+SELECT '-- * REPLACE (0 AS m) with m MATERIALIZED (hidden from *): HAVING m stays bound to source under ROLLUP ---';
+SELECT count() FROM (SELECT * REPLACE (0 AS m) FROM t_04326_matview GROUP BY a WITH ROLLUP HAVING m > 0 SETTINGS group_by_use_nulls = 0); -- { serverError NOT_AN_AGGREGATE }
+SELECT count() FROM (SELECT * REPLACE (0 AS m) FROM t_04326_matview GROUP BY a WITH ROLLUP HAVING m > 0 SETTINGS group_by_use_nulls = 1); -- { serverError NOT_AN_AGGREGATE }
+DROP TABLE t_04326_matview;

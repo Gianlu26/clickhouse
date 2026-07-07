@@ -6003,32 +6003,142 @@ void QueryAnalyzer::resolveQueryJoinTreeNode(QueryTreeNodePtr & join_tree_node, 
   * Only unresolved IdentifierNode references are rewritten, so this is a no-op unless the query
   * actually has a `SELECT * REPLACE (...)` matcher in its projection.
   */
+/** Names of the SOURCE columns a projection matcher actually expands to, computed the way
+  * resolveMatcher selects them (qualifier + `buildGetColumnsOptions` column-kind filter +
+  * `isMatchingColumn`), but WITHOUT the column-node construction / function resolution side
+  * effects that full matcher resolution performs. Used only to decide which REPLACE names are
+  * real replacement targets in the deferred group_by_use_nulls path.
+  *
+  * A scope-wide union of every table expression's columns is NOT equivalent: `isMatchingColumn`
+  * ignores the matcher qualifier (`MatcherNode.cpp`, ASTERISK returns true unconditionally), and
+  * the scope-wide column cache is built from `GetColumnsOptions::All`. So a qualified matcher
+  * (`t1.* REPLACE (0 AS c)` where `c` exists only in `t2`) or a name hidden from `*` by the
+  * alias/materialized/virtual-column settings would be treated as a replacement target on the
+  * deferred path but not on the non-deferred path, an observable divergence under
+  * group_by_use_nulls (#91119).
+  */
+std::unordered_set<std::string> QueryAnalyzer::collectMatcherProducedColumnNames(
+    const QueryTreeNodePtr & matcher_node, IdentifierResolveScope & scope)
+{
+    auto & matcher_node_typed = matcher_node->as<MatcherNode &>();
+    std::unordered_set<std::string> produced_names;
+
+    auto collect_from_columns = [&](const NamesAndTypes & columns)
+    {
+        for (const auto & column : columns)
+            if (matcher_node_typed.isMatchingColumn(column.name))
+                produced_names.insert(column.name);
+    };
+
+    /// Mirror resolveQualifiedMatcher / resolveUnqualifiedMatcher source selection, but collect
+    /// names only. A qualified matcher needs a non-const matcher pointer for the identifier lookup;
+    /// take a local copy of the matcher node so the lookup helpers get their `QueryTreeNodePtr &`
+    /// without mutating the projection node.
+    QueryTreeNodePtr matcher_node_copy = matcher_node;
+
+    if (matcher_node_typed.isQualified())
+    {
+        /// Qualified expression matcher: qualifier resolves to a compound expression and the
+        /// matcher expands its tuple element names (resolveQualifiedMatcher first branch).
+        auto expression_lookup = IdentifierLookup{matcher_node_typed.getQualifiedIdentifier(), IdentifierLookupContext::EXPRESSION};
+        auto expression_result = tryResolveIdentifier(expression_lookup, scope);
+        if (auto expression_node = expression_result.resolved_identifier)
+        {
+            auto result_type = expression_node->getResultType();
+            while (true)
+            {
+                if (const auto * nullable_type = typeid_cast<const DataTypeNullable *>(result_type.get()))
+                    result_type = nullable_type->getNestedType();
+                else if (const auto * array_type = typeid_cast<const DataTypeArray *>(result_type.get()))
+                    result_type = array_type->getNestedType();
+                else if (const auto * map_type = typeid_cast<const DataTypeMap *>(result_type.get()))
+                    result_type = map_type->getNestedType();
+                else
+                    break;
+            }
+            if (const auto * tuple_data_type = typeid_cast<const DataTypeTuple *>(result_type.get()))
+                for (const auto & element_name : tuple_data_type->getElementNames())
+                    if (matcher_node_typed.isMatchingColumn(element_name))
+                        produced_names.insert(element_name);
+            return produced_names;
+        }
+
+        /// Qualified table matcher: qualifier resolves to a single table expression; expand only
+        /// that table's columns (resolveQualifiedMatcher second branch).
+        IdentifierResolveContext identifier_resolve_settings;
+        identifier_resolve_settings.allow_to_check_cte = false;
+        identifier_resolve_settings.allow_to_check_database_catalog = false;
+        auto table_lookup = IdentifierLookup{matcher_node_typed.getQualifiedIdentifier(), IdentifierLookupContext::TABLE_EXPRESSION};
+        auto table_expression_node = tryResolveIdentifier(table_lookup, scope, identifier_resolve_settings).resolved_identifier;
+        if (!table_expression_node)
+            return produced_names;
+
+        if (auto * query_node = table_expression_node->as<QueryNode>())
+            collect_from_columns(query_node->getProjectionColumns());
+        else if (auto * union_node = table_expression_node->as<UnionNode>())
+            collect_from_columns(union_node->computeProjectionColumns());
+        else if (auto * table_node = table_expression_node->as<TableNode>())
+        {
+            auto get_columns_options = buildGetColumnsOptions(matcher_node_copy, scope.context);
+            auto storage_columns = table_node->getStorageSnapshot()->getColumns(get_columns_options);
+            collect_from_columns(NamesAndTypes(storage_columns.begin(), storage_columns.end()));
+        }
+        else if (auto * table_function_node = table_expression_node->as<TableFunctionNode>())
+        {
+            auto get_columns_options = buildGetColumnsOptions(matcher_node_copy, scope.context);
+            auto storage_columns = table_function_node->getStorageSnapshot()->getColumns(get_columns_options);
+            collect_from_columns(NamesAndTypes(storage_columns.begin(), storage_columns.end()));
+        }
+        return produced_names;
+    }
+
+    /// Unqualified matcher (`*` / COLUMNS): expand every join-tree table expression, applying the
+    /// same column-kind filter storage nodes use (resolveUnqualifiedMatcher per-table branch).
+    auto * nearest_query_scope = scope.getNearestQueryScope();
+    auto * nearest_query_node = nearest_query_scope ? nearest_query_scope->scope_node->as<QueryNode>() : nullptr;
+    if (!nearest_query_node || !nearest_query_node->getJoinTree())
+        return produced_names;
+
+    for (const auto & table_expression : buildTableExpressionsStack(nearest_query_node->getJoinTree()))
+    {
+        if (auto * query_node = table_expression->as<QueryNode>())
+            collect_from_columns(query_node->getProjectionColumns());
+        else if (auto * union_node = table_expression->as<UnionNode>())
+            collect_from_columns(union_node->computeProjectionColumns());
+        else if (auto * table_node = table_expression->as<TableNode>())
+        {
+            auto get_columns_options = buildGetColumnsOptions(matcher_node_copy, scope.context);
+            auto storage_columns = table_node->getStorageSnapshot()->getColumns(get_columns_options);
+            collect_from_columns(NamesAndTypes(storage_columns.begin(), storage_columns.end()));
+        }
+        else if (auto * table_function_node = table_expression->as<TableFunctionNode>())
+        {
+            auto get_columns_options = buildGetColumnsOptions(matcher_node_copy, scope.context);
+            auto storage_columns = table_function_node->getStorageSnapshot()->getColumns(get_columns_options);
+            collect_from_columns(NamesAndTypes(storage_columns.begin(), storage_columns.end()));
+        }
+    }
+    return produced_names;
+}
+
 void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed, IdentifierResolveScope & scope)
 {
     std::unordered_map<std::string, QueryTreeNodePtr> replace_transformer_mappings;
-
-    /// Source column names that the matchers below can actually expand to, taken from the
-    /// already-resolved join-tree table expressions. resolveMatcher registers a REPLACE mapping
-    /// (line ~2597) only after `findReplacementExpression(column_name)` succeeds for a matched
-    /// SOURCE column; a REPLACE name that matches no produced column is never treated as a
-    /// replacement target and stays unresolved. So the deferred map must be built from the actual
-    /// matcher expansion, not merely from the transformer declarations, or a non-matching name
-    /// (e.g. `REPLACE (0 AS d)` with no column `d`) would rewrite `HAVING d > 0` -> `HAVING 0 > 0`
-    /// under group_by_use_nulls=1 while the non-deferred path errors with UNKNOWN_IDENTIFIER (#91119).
-    std::unordered_set<std::string, StringTransparentHash, std::equal_to<>> matched_source_column_names;
-    for (const auto & [table_expression_node, table_expression_data] : scope.table_expression_node_to_data)
-    {
-        if (!scope.registered_table_expression_nodes.contains(table_expression_node))
-            continue;
-        for (const auto & column_name_and_type : table_expression_data.column_names_and_types)
-            matched_source_column_names.insert(column_name_and_type.name);
-    }
 
     for (const auto & projection_node : query_node_typed.getProjection().getNodes())
     {
         auto * matcher_node = projection_node->as<MatcherNode>();
         if (!matcher_node)
             continue;
+
+        /// The names this matcher actually produces (qualifier- and column-kind-aware). resolveMatcher
+        /// registers a REPLACE mapping (line ~2597) only after `findReplacementExpression(column_name)`
+        /// succeeds for a matched SOURCE column; a REPLACE name that matches no produced column is never
+        /// a replacement target and stays unresolved. A scope-wide, qualifier-blind name union would
+        /// treat `t1.* REPLACE (0 AS c)` (with `c` only in `t2`) or a name hidden from `*` by
+        /// alias/materialized/virtual settings as a target on this deferred path but not on the
+        /// non-deferred path, silently changing results under group_by_use_nulls=1 (#91119).
+        const auto matcher_produced_column_names = collectMatcherProducedColumnNames(projection_node, scope);
 
         /// Register a REPLACE mapping only for names that actually survive matcher expansion in
         /// transformer order, mirroring resolveMatcher's per-column loop. There, a matched column
@@ -6056,9 +6166,9 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
             {
                 const auto & name = replacement_names[i];
 
-                /// The name must match a column the matcher actually produces, otherwise (like the
+                /// The name must be one the matcher actually produces, otherwise (like the
                 /// non-deferred path) it is not a replacement target at all.
-                if (!matched_source_column_names.contains(name) || !matcher_node->isMatchingColumn(name))
+                if (!matcher_produced_column_names.contains(name))
                     continue;
 
                 bool consumed_before_replace = false;
