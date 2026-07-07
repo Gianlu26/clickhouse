@@ -136,3 +136,17 @@ COLUMN id: N, column_name: k, result_type: Int32, source_id: N
 COLUMN id: N, column_name: number, result_type: Nullable(UInt64), source_id: N
 COLUMN id: N, column_name: number, result_type: Nullable(UInt64), source_id: N
 COLUMN id: N, column_name: number, result_type: UInt64, source_id: N
+-- 109509 correlated key in function argument, GROUPING SETS ---
+2
+2
+2
+2
+-- 109509 exact fuzzer query completes ---
+64
+-- 109509 type pin: correlated key deduplicated ---
+2
+-- 109509 two distinct correlated keys both preserved ---
+1
+5
+7
+3
