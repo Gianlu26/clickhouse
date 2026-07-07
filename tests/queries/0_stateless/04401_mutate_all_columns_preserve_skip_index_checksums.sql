@@ -16,7 +16,9 @@ CREATE TABLE t_skip_idx_checksums
     INDEX set_v v TYPE set(100) GRANULARITY 1
 )
 ENGINE = MergeTree ORDER BY k
-SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0;
+-- Force eager index-size calculation so secondary_indices_compressed_bytes is deterministic
+-- across environments (lazily it depends on whether checksums are loaded at query time).
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, columns_and_secondary_indices_sizes_lazy_calculation = 0;
 
 INSERT INTO t_skip_idx_checksums (k, s, v) SELECT number, toString(number % 50), number % 100 FROM numbers(2000);
 OPTIMIZE TABLE t_skip_idx_checksums FINAL;
