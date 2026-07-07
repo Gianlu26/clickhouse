@@ -118,3 +118,17 @@ UInt8
 0
 -- mixed lambda tuple(x, sum(x)): the non-aggregate x stays wrapped Nullable per-occurrence ---
 Tuple(Nullable(UInt64), UInt64)
+-- EXCEPT c before REPLACE (0 AS c): HAVING keeps c bound to source under ROLLUP ---
+0
+1
+2
+0
+1
+2
+-- EXCEPT c before REPLACE (0 AS c): HAVING keeps c bound to source under GROUPING SETS ---
+0
+1
+2
+0
+1
+2

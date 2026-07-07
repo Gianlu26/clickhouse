@@ -160,3 +160,16 @@ SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY GR
 SELECT * REPLACE (-c AS c) FROM (SELECT number AS c FROM numbers(4)) GROUP BY GROUPING SETS ((), (c)) ORDER BY c WITH FILL FROM -5 TO 1 SETTINGS group_by_use_nulls = 1;
 SELECT '-- mixed lambda tuple(x, sum(x)): the non-aggregate x stays wrapped Nullable per-occurrence ---';
 SELECT DISTINCT toTypeName(*) FROM (SELECT * APPLY x -> tuple(x, sum(x)) FROM numbers(2) GROUP BY number WITH ROLLUP) SETTINGS group_by_use_nulls = 1;
+
+-- The deferred SELECT * REPLACE rewrite must build its rewrite map from the columns that
+-- actually survive matcher expansion in transformer order, exactly like resolveMatcher. A
+-- REPLACE name that an earlier EXCEPT already dropped never reaches the REPLACE step there,
+-- so a clause reference to that name stays bound to the grouped source column. Pre-registering
+-- every declared REPLACE name would rewrite `HAVING c > 0` to `HAVING 0 > 0` under
+-- group_by_use_nulls = 1 and silently drop all rows. Both settings must agree now (#91119).
+SELECT '-- EXCEPT c before REPLACE (0 AS c): HAVING keeps c bound to source under ROLLUP ---';
+SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY number, c WITH ROLLUP HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 0;
+SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY number, c WITH ROLLUP HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 1;
+SELECT '-- EXCEPT c before REPLACE (0 AS c): HAVING keeps c bound to source under GROUPING SETS ---';
+SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY GROUPING SETS ((number, c), ()) HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 0;
+SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY GROUPING SETS ((number, c), ()) HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 1;

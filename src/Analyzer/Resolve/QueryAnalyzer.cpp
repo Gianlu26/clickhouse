@@ -6013,16 +6013,60 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
         if (!matcher_node)
             continue;
 
-        for (const auto & transformer : matcher_node->getColumnTransformers().getNodes())
+        /// Register a REPLACE mapping only for names that actually survive matcher expansion in
+        /// transformer order, mirroring resolveMatcher's per-column loop. There, a matched column
+        /// reaches (and registers) a REPLACE transformer only if no earlier transformer already
+        /// consumed it: an earlier APPLY (sets `apply_transformer_was_used`) makes the REPLACE
+        /// branch `continue`, an earlier matching EXCEPT drops the column (`node = {}; break`), and
+        /// an earlier matching REPLACE claims it (`replace_transformer_was_used`). Pre-registering
+        /// every declared REPLACE name would rewrite references that the non-deferred path leaves
+        /// bound to the source column — e.g. `SELECT * EXCEPT c REPLACE (0 AS c) ... WITH ROLLUP
+        /// HAVING c > 0` turns into `HAVING 0 > 0` under group_by_use_nulls=1 and silently drops
+        /// rows (#91119).
+        const auto & transformers = matcher_node->getColumnTransformers().getNodes();
+        for (size_t replace_index = 0; replace_index < transformers.size(); ++replace_index)
         {
-            const auto * replace_transformer = transformer->as<ReplaceColumnTransformerNode>();
+            const auto * replace_transformer = transformers[replace_index]->as<ReplaceColumnTransformerNode>();
             if (!replace_transformer)
                 continue;
 
             const auto & replacement_names = replace_transformer->getReplacementsNames();
             const auto & replacement_nodes = replace_transformer->getReplacements().getNodes();
             for (size_t i = 0; i < replacement_names.size(); ++i)
-                replace_transformer_mappings.emplace(replacement_names[i], replacement_nodes[i]);
+            {
+                const auto & name = replacement_names[i];
+
+                bool consumed_before_replace = false;
+                for (size_t earlier_index = 0; earlier_index < replace_index; ++earlier_index)
+                {
+                    const auto & earlier = transformers[earlier_index];
+                    if (earlier->as<ApplyColumnTransformerNode>())
+                    {
+                        consumed_before_replace = true;
+                        break;
+                    }
+                    if (const auto * except_transformer = earlier->as<ExceptColumnTransformerNode>())
+                    {
+                        if (except_transformer->isColumnMatching(name))
+                        {
+                            consumed_before_replace = true;
+                            break;
+                        }
+                    }
+                    else if (const auto * earlier_replace = earlier->as<ReplaceColumnTransformerNode>())
+                    {
+                        const auto & earlier_names = earlier_replace->getReplacementsNames();
+                        if (std::find(earlier_names.begin(), earlier_names.end(), name) != earlier_names.end())
+                        {
+                            consumed_before_replace = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!consumed_before_replace)
+                    replace_transformer_mappings.emplace(name, replacement_nodes[i]);
+            }
         }
     }
 
