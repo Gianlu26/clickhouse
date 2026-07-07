@@ -132,3 +132,9 @@ Tuple(Nullable(UInt64), UInt64)
 0
 1
 2
+-- REPLACE (0 AS d) with no column d: HAVING d stays unresolved under ROLLUP ---
+-- REPLACE (0 AS d) with no column d: HAVING d stays unresolved under GROUPING SETS ---
+-- REPLACE (0 AS d) with no column d: ORDER BY d stays unresolved under ROLLUP ---
+-- REPLACE ((c * 10) AS c) matches c: HAVING sees the replacement under both settings ---
+20
+20

@@ -173,3 +173,26 @@ SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) 
 SELECT '-- EXCEPT c before REPLACE (0 AS c): HAVING keeps c bound to source under GROUPING SETS ---';
 SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY GROUPING SETS ((number, c), ()) HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 0;
 SELECT * EXCEPT c REPLACE (0 AS c) FROM (SELECT number, 1 AS c FROM numbers(3)) GROUP BY GROUPING SETS ((number, c), ()) HAVING c > 0 ORDER BY number SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 1;
+
+-- The deferred SELECT * REPLACE rewrite must build its map only for REPLACE names that a
+-- matched SOURCE column actually produces, exactly like resolveMatcher (which registers a
+-- rewrite only after findReplacementExpression succeeds for a matched column). A non-strict
+-- REPLACE name that matches no produced column is not a replacement target at all: the
+-- non-deferred path leaves such a reference unresolved (UNKNOWN_IDENTIFIER). Pre-registering
+-- every declared REPLACE name would instead rewrite `HAVING d > 0` to `HAVING 0 > 0` under
+-- group_by_use_nulls = 1, silently accepting a query the normal path rejects. Both settings
+-- must reject `d` now (#91119).
+SELECT '-- REPLACE (0 AS d) with no column d: HAVING d stays unresolved under ROLLUP ---';
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING d > 0 SETTINGS group_by_use_nulls = 0; -- { serverError UNKNOWN_IDENTIFIER }
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING d > 0 SETTINGS group_by_use_nulls = 1; -- { serverError UNKNOWN_IDENTIFIER }
+SELECT '-- REPLACE (0 AS d) with no column d: HAVING d stays unresolved under GROUPING SETS ---';
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY GROUPING SETS ((c), ()) HAVING d > 0 SETTINGS group_by_use_nulls = 0; -- { serverError UNKNOWN_IDENTIFIER }
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY GROUPING SETS ((c), ()) HAVING d > 0 SETTINGS group_by_use_nulls = 1; -- { serverError UNKNOWN_IDENTIFIER }
+SELECT '-- REPLACE (0 AS d) with no column d: ORDER BY d stays unresolved under ROLLUP ---';
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP ORDER BY d SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 0; -- { serverError UNKNOWN_IDENTIFIER }
+SELECT * REPLACE (0 AS d) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP ORDER BY d SETTINGS enable_positional_arguments = 0, group_by_use_nulls = 1; -- { serverError UNKNOWN_IDENTIFIER }
+-- A matching REPLACE name still rewrites the clause reference to the replacement expression
+-- under both settings (the map-building change must not drop genuine replacements).
+SELECT '-- REPLACE ((c * 10) AS c) matches c: HAVING sees the replacement under both settings ---';
+SELECT * REPLACE ((c * 10) AS c) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING c > 15 ORDER BY c NULLS LAST SETTINGS group_by_use_nulls = 0;
+SELECT * REPLACE ((c * 10) AS c) FROM (SELECT number AS c FROM numbers(3)) GROUP BY c WITH ROLLUP HAVING c > 15 ORDER BY c NULLS LAST SETTINGS group_by_use_nulls = 1;

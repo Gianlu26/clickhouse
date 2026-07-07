@@ -257,7 +257,7 @@ private:
 
     void applyGroupByUseNullsToExpression(QueryTreeNodePtr & node, IdentifierResolveScope & scope);
 
-    void applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed);
+    void applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed, IdentifierResolveScope & scope);
 
     ProjectionNames resolveExpressionNodeList(QueryTreeNodePtr & node_list, IdentifierResolveScope & scope, bool allow_lambda_expression, bool allow_table_expression, bool allow_niladic_functions = true);
 

@@ -6003,26 +6003,46 @@ void QueryAnalyzer::resolveQueryJoinTreeNode(QueryTreeNodePtr & join_tree_node, 
   * Only unresolved IdentifierNode references are rewritten, so this is a no-op unless the query
   * actually has a `SELECT * REPLACE (...)` matcher in its projection.
   */
-void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed)
+void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & query_node_typed, IdentifierResolveScope & scope)
 {
     std::unordered_map<std::string, QueryTreeNodePtr> replace_transformer_mappings;
 
+    /// Source column names that the matchers below can actually expand to, taken from the
+    /// already-resolved join-tree table expressions. resolveMatcher registers a REPLACE mapping
+    /// (line ~2597) only after `findReplacementExpression(column_name)` succeeds for a matched
+    /// SOURCE column; a REPLACE name that matches no produced column is never treated as a
+    /// replacement target and stays unresolved. So the deferred map must be built from the actual
+    /// matcher expansion, not merely from the transformer declarations, or a non-matching name
+    /// (e.g. `REPLACE (0 AS d)` with no column `d`) would rewrite `HAVING d > 0` -> `HAVING 0 > 0`
+    /// under group_by_use_nulls=1 while the non-deferred path errors with UNKNOWN_IDENTIFIER (#91119).
+    std::unordered_set<std::string, StringTransparentHash, std::equal_to<>> matched_source_column_names;
+    for (const auto & [table_expression_node, table_expression_data] : scope.table_expression_node_to_data)
+    {
+        if (!scope.registered_table_expression_nodes.contains(table_expression_node))
+            continue;
+        for (const auto & column_name_and_type : table_expression_data.column_names_and_types)
+            matched_source_column_names.insert(column_name_and_type.name);
+    }
+
     for (const auto & projection_node : query_node_typed.getProjection().getNodes())
     {
-        const auto * matcher_node = projection_node->as<MatcherNode>();
+        auto * matcher_node = projection_node->as<MatcherNode>();
         if (!matcher_node)
             continue;
 
         /// Register a REPLACE mapping only for names that actually survive matcher expansion in
         /// transformer order, mirroring resolveMatcher's per-column loop. There, a matched column
-        /// reaches (and registers) a REPLACE transformer only if no earlier transformer already
-        /// consumed it: an earlier APPLY (sets `apply_transformer_was_used`) makes the REPLACE
-        /// branch `continue`, an earlier matching EXCEPT drops the column (`node = {}; break`), and
-        /// an earlier matching REPLACE claims it (`replace_transformer_was_used`). Pre-registering
-        /// every declared REPLACE name would rewrite references that the non-deferred path leaves
-        /// bound to the source column — e.g. `SELECT * EXCEPT c REPLACE (0 AS c) ... WITH ROLLUP
-        /// HAVING c > 0` turns into `HAVING 0 > 0` under group_by_use_nulls=1 and silently drops
-        /// rows (#91119).
+        /// reaches (and registers) a REPLACE transformer only if the matcher produces a source
+        /// column of that name (`findReplacementExpression` succeeds) AND no earlier transformer
+        /// already consumed it: an earlier APPLY (sets `apply_transformer_was_used`) makes the
+        /// REPLACE branch `continue`, an earlier matching EXCEPT drops the column
+        /// (`node = {}; break`), and an earlier matching REPLACE claims it
+        /// (`replace_transformer_was_used`). Pre-registering every declared REPLACE name would
+        /// rewrite references that the non-deferred path leaves bound to the source column, or
+        /// leaves unresolved — e.g. `SELECT * EXCEPT c REPLACE (0 AS c) ... WITH ROLLUP
+        /// HAVING c > 0` turns into `HAVING 0 > 0`, and `SELECT * REPLACE (0 AS d)` with no
+        /// column `d` turns `HAVING d > 0` into `HAVING 0 > 0` instead of erroring — silently
+        /// changing results under group_by_use_nulls=1 (#91119).
         const auto & transformers = matcher_node->getColumnTransformers().getNodes();
         for (size_t replace_index = 0; replace_index < transformers.size(); ++replace_index)
         {
@@ -6035,6 +6055,11 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
             for (size_t i = 0; i < replacement_names.size(); ++i)
             {
                 const auto & name = replacement_names[i];
+
+                /// The name must match a column the matcher actually produces, otherwise (like the
+                /// non-deferred path) it is not a replacement target at all.
+                if (!matched_source_column_names.contains(name) || !matcher_node->isMatchingColumn(name))
+                    continue;
 
                 bool consumed_before_replace = false;
                 for (size_t earlier_index = 0; earlier_index < replace_index; ++earlier_index)
@@ -6345,7 +6370,7 @@ void QueryAnalyzer::resolveQuery(const QueryTreeNodePtr & query_node, Identifier
         /// and the references stay bound to the original key instead of the replacement (#91119).
         /// Perform the identifier rewrite here, before the clauses are resolved, mirroring the
         /// order the non-deferred path already relies on.
-        applyReplaceTransformersToUnresolvedClauses(query_node_typed);
+        applyReplaceTransformersToUnresolvedClauses(query_node_typed, scope);
     }
 
     if (auto & prewhere_node = query_node_typed.getPrewhere())
