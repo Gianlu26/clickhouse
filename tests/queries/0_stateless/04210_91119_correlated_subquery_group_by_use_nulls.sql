@@ -318,8 +318,12 @@ WHERE explain ILIKE '%column_name: k, result_type: Nullable(UInt64)%';
 
 -- A genuinely distinct second correlated key (`j`) must still be kept: dedup by (name, source)
 -- must not over-collapse different columns of the same source.
+-- Wrapped in a subquery and ordered by the result: the GROUPING SETS rows have no inherent
+-- order, so join-order randomization (query_plan_optimize_join_order_randomize) permutes them.
 SELECT '-- 109509 two distinct correlated keys both preserved ---';
-SELECT (SELECT max(a.k) + max(a.j))
-FROM (SELECT number AS k, number + 1 AS j FROM numbers(4)) AS a
-GROUP BY GROUPING SETS ((k, j), ())
+SELECT x FROM (
+    SELECT (SELECT max(a.k) + max(a.j)) AS x
+    FROM (SELECT number AS k, number + 1 AS j FROM numbers(4)) AS a
+    GROUP BY GROUPING SETS ((k, j), ())
+) ORDER BY x NULLS LAST
 SETTINGS compatibility = '24.3', group_by_use_nulls = 1, allow_experimental_correlated_subqueries = 1;
