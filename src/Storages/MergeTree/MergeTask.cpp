@@ -20,7 +20,9 @@
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/MergeTreeTransaction.h>
 #include <Interpreters/PreparedSets.h>
+#include <Interpreters/RequiredSourceColumnsVisitor.h>
 #include <Interpreters/createSubcolumnsExtractionActions.h>
+#include <Parsers/IAST.h>
 #include <Parsers/parseIdentifierOrStringLiteral.h>
 #include <Processors/Merges/AggregatingSortedTransform.h>
 #include <Processors/Merges/CoalescingSortedTransform.h>
@@ -168,6 +170,64 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TIMEOUT_EXCEEDED;
     extern const int QUERY_WAS_CANCELLED;
+}
+
+namespace
+{
+
+/// Collect the physical storage columns that a column's `DEFAULT` expression semantically
+/// depends on. It uses the same scope-aware dependency analysis as default evaluation
+/// (see `addDefaultRequiredExpressionsRecursively` / `evaluateMissingDefaults`):
+/// `RequiredSourceColumnsVisitor` correctly ignores lambda formal parameters, so
+/// `arrayMap(x -> f(x), col)` depends on `col`, not on a column named `x`. `ALIAS` columns are
+/// expanded recursively into the physical columns they ultimately read, so that a default
+/// depending on an expired column through an alias is detected. Each source column is resolved to
+/// its storage column name (e.g. the subcolumn `m.keys` resolves to the `Map` column `m`).
+NameSet collectDefaultStorageDependencies(const ASTPtr & default_expression, const ColumnsDescription & columns_desc)
+{
+    NameSet result;
+    NameSet visited_aliases;
+
+    std::vector<ASTPtr> to_visit;
+    to_visit.push_back(default_expression);
+
+    while (!to_visit.empty())
+    {
+        /// Clone defensively so the shared column-description AST is never touched, mirroring
+        /// how `evaluateMissingDefaults` analyses a cloned copy of the default expression.
+        auto expression = to_visit.back()->clone();
+        to_visit.pop_back();
+
+        RequiredSourceColumnsVisitor::Data columns_context;
+        RequiredSourceColumnsVisitor(columns_context).visit(expression);
+
+        for (const auto & required_name : columns_context.requiredColumns())
+        {
+            auto resolved = columns_desc.tryGetColumn(
+                GetColumnsOptions(GetColumnsOptions::All).withSubcolumns(), required_name);
+            if (!resolved)
+                continue;
+
+            auto storage_name = resolved->getNameInStorage();
+
+            /// An `ALIAS` column is not physically stored, so it never appears in `expired_columns`.
+            /// Expand it into the physical columns its expression reads instead. `visited_aliases`
+            /// guards against cycles in (mutually) recursive alias definitions.
+            auto dependency_default = columns_desc.getDefault(storage_name);
+            if (dependency_default && dependency_default->kind == ColumnDefaultKind::Alias && dependency_default->expression)
+            {
+                if (visited_aliases.emplace(storage_name).second)
+                    to_visit.push_back(dependency_default->expression);
+                continue;
+            }
+
+            result.emplace(std::move(storage_name));
+        }
+    }
+
+    return result;
+}
+
 }
 
 /// Transform that builds statistics for columns and doesn't change the chunk.
@@ -676,6 +736,49 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::prepare() const
         {
             if (!columns_present_in_parts.contains(storage_column.name) && !columns_desc.getDefault(storage_column.name))
                 global_ctx->new_data_part->expired_columns.emplace(storage_column.name);
+        }
+
+        /// Partial fix for (1) above: for Nested subcolumns whose DEFAULT transitively depends on
+        /// an already-expired column, also expire them — vertical merge cannot materialize them
+        /// correctly, and the wrong array dimensions corrupt shared Nested offsets.
+        /// See https://github.com/ClickHouse/ClickHouse/issues/86123
+        {
+            auto & expired_columns = global_ctx->new_data_part->expired_columns;
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (const auto & storage_column : global_ctx->storage_columns)
+                {
+                    if (expired_columns.contains(storage_column.name))
+                        continue;
+                    if (columns_present_in_parts.contains(storage_column.name))
+                        continue;
+
+                    auto split = Nested::splitName(storage_column.name);
+                    if (split.second.empty())
+                        continue;
+
+                    auto col_default = columns_desc.getDefault(storage_column.name);
+                    if (!col_default || !col_default->expression)
+                        continue;
+
+                    /// Determine the physical storage columns the DEFAULT expression actually reads.
+                    /// This uses scope-aware dependency analysis (lambda parameters excluded) and
+                    /// expands `ALIAS` columns, so both false positives (a lambda parameter that
+                    /// happens to share a name with an expired column) and false negatives (a
+                    /// dependency reached through an alias) are avoided.
+                    for (const auto & dependency : collectDefaultStorageDependencies(col_default->expression, columns_desc))
+                    {
+                        if (expired_columns.contains(dependency))
+                        {
+                            expired_columns.emplace(storage_column.name);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
