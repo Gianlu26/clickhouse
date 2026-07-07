@@ -2154,11 +2154,16 @@ private:
                 /// projections. Without this the preserved skp_idx_* files are missing from
                 /// checksums.txt and CHECK TABLE fails with UNEXPECTED_FILE_IN_DATA_PART.
                 ///
-                /// Resolve the exact per-substream data/mark filenames via getStreamNameOrHash
-                /// instead of scanning checksums by the raw skp_idx_<name> prefix: with
-                /// replace_long_file_name_to_hash (long / case-insensitive names) a substream
-                /// is stored under sipHash128String(stream_name), which the prefix scan never
-                /// reaches, so a long-named index would still be dropped by the full rewrite.
+                /// Enumerate the substreams that actually exist in the SOURCE part via
+                /// getDeserializedFormat(source_part->checksums, ...) rather than the writer's
+                /// current getSubstreams(): for indices whose on-disk format changed
+                /// (e.g. minmax stores ".idx2" now but old parts have ".idx"), getSubstreams()
+                /// reports only the current extension, so an upgraded legacy part would keep
+                /// its mark file but lose the index data file during the full rewrite.
+                /// getDeserializedFormat probes the source checksums and returns the exact
+                /// extensions present. getStreamNameOrHash then resolves each stream's real
+                /// filename, covering replace_long_file_name_to_hash (long / case-insensitive
+                /// names hashed via sipHash128String) which a raw prefix scan would miss.
                 auto carry = [&](const String & stream_name, const String & extension)
                 {
                     auto actual = IMergeTreeDataPart::getStreamNameOrHash(stream_name, extension, ctx->source_part->checksums);
@@ -2169,7 +2174,10 @@ private:
                     ctx->all_gathered_data.checksums.addFile(file_name, ctx->source_part->checksums.files.at(file_name));
                 };
 
-                for (const auto & substream : index_ptr->getSubstreams())
+                auto index_format = index_ptr->getDeserializedFormat(
+                    ctx->source_part->checksums, index_ptr->getFileName(), &ctx->source_part->getDataPartStorage());
+
+                for (const auto & substream : index_format.substreams)
                 {
                     const String stream_name = index_ptr->getFileName() + substream.suffix;
                     carry(stream_name, substream.extension);
