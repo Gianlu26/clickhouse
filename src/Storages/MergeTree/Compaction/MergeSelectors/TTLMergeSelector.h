@@ -34,6 +34,8 @@ protected:
     /// Returns true if part can be used during ranges building process.
     virtual bool canConsiderPart(const PartProperties & part) const = 0;
 
+    const time_t current_time;
+
 private:
     struct CenterPosition
     {
@@ -60,7 +62,6 @@ private:
         size_t & usable_parts,
         DisjointPartsRangesSet & disjoint_set) const;
 
-    const time_t current_time;
     const PartitionIdToTTLs * merge_due_times;
     const size_t max_parts_to_merge_at_once;
 };
@@ -111,7 +112,7 @@ private:
 class TTLIndexClearMergeSelector : public ITTLMergeSelector
 {
 public:
-    explicit TTLIndexClearMergeSelector(time_t current_time_);
+    TTLIndexClearMergeSelector(time_t current_time_, bool is_replicated_);
 
     PartsRanges select(
         const PartsRanges & parts_ranges,
@@ -121,7 +122,8 @@ public:
 private:
     time_t getTTLForPart(const PartProperties & part) const override;
     bool canConsiderPart(const PartProperties & part) const override;
-    time_t current_time;
+
+    const bool is_replicated;
 };
 
 }

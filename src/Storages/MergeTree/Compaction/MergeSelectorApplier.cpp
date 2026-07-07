@@ -51,6 +51,7 @@ struct ChooseContext
     const time_t current_time;
     const bool aggressive;
     const bool can_generate_ttl_clear_index_merges;
+    const bool is_replicated;
 };
 
 MergeSelectorChoices pack(const ChooseContext & ctx, PartsRanges && ranges, MergeType type)
@@ -108,7 +109,7 @@ MergeSelectorChoices tryChooseTTLMerge(const ChooseContext & ctx)
         && ctx.metadata_snapshot.hasAnyIndexClearTTL()
         && ctx.can_generate_ttl_clear_index_merges)
     {
-        TTLIndexClearMergeSelector index_clear_ttl_selector(ctx.current_time);
+        TTLIndexClearMergeSelector index_clear_ttl_selector(ctx.current_time, ctx.is_replicated);
         IMergeSelector::RangeFilter range_filter = [&](PartsRangeView range)
         {
             if (ctx.range_filter && !ctx.range_filter(range))
@@ -232,6 +233,7 @@ MergeSelectorChoices MergeSelectorApplier::chooseMergesFrom(
     const PartitionIdToTTLs & next_recompress_times,
     bool can_use_ttl_merges,
     bool can_generate_ttl_clear_index_merges,
+    bool is_replicated,
     time_t current_time) const
 {
     ChooseContext ctx{
@@ -248,6 +250,7 @@ MergeSelectorChoices MergeSelectorApplier::chooseMergesFrom(
         .current_time = current_time,
         .aggressive = aggressive,
         .can_generate_ttl_clear_index_merges = can_generate_ttl_clear_index_merges,
+        .is_replicated = is_replicated,
     };
 
     /// A read-only table (the `table_readonly` MergeTree setting) does not modify any data on disk and
