@@ -363,6 +363,25 @@ TTLDescription TTLDescription::getTTLFromAST(
     return result;
 }
 
+TTLDescription TTLDescription::getTTLForColumnFromAST(
+    const ASTPtr & definition_ast,
+    const ColumnsDescription & columns,
+    ContextPtr context,
+    const KeyDescription & primary_key,
+    bool is_attach)
+{
+    auto result = getTTLFromAST(definition_ast, columns, context, primary_key, is_attach);
+
+    /// The column TTL grammar cannot produce `CLEAR INDEX` today, but check explicitly rather
+    /// than rely on the grammar.
+    if (result.mode == TTLMode::CLEAR_INDEX)
+        throw Exception(
+            ErrorCodes::BAD_TTL_EXPRESSION,
+            "TTL CLEAR INDEX is a table-level TTL action and cannot be used in column TTL");
+
+    return result;
+}
+
 
 TTLTableDescription::TTLTableDescription(const TTLTableDescription & other)
  : definition_ast(other.definition_ast ? other.definition_ast->clone() : nullptr)

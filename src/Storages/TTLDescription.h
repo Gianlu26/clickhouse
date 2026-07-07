@@ -104,6 +104,10 @@ struct TTLDescription
     /// Parse TTL structure from definition. Able to parse both column and table TTLs.
     static TTLDescription getTTLFromAST(const ASTPtr & definition_ast, const ColumnsDescription & columns, ContextPtr context, const KeyDescription & primary_key, bool is_attach);
 
+    /// Same as `getTTLFromAST`, for column TTLs: additionally rejects TTL actions that are only
+    /// valid in a table TTL (`CLEAR INDEX`).
+    static TTLDescription getTTLForColumnFromAST(const ASTPtr & definition_ast, const ColumnsDescription & columns, ContextPtr context, const KeyDescription & primary_key, bool is_attach);
+
     TTLDescription() = default;
     TTLDescription(const TTLDescription & other);
     TTLDescription & operator=(const TTLDescription & other);
