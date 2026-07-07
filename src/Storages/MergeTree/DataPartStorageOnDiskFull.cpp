@@ -19,31 +19,101 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
 }
 
-DataPartStorageOnDiskFull::DataPartStorageOnDiskFull(VolumePtr volume_, std::string root_path_, std::string part_dir_)
+DataPartStorageOnDiskFull::DataPartStorageOnDiskFull(
+    VolumePtr volume_,
+    std::string root_path_,
+    std::string part_dir_)
     : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_))
 {
 }
 
 DataPartStorageOnDiskFull::DataPartStorageOnDiskFull(
-    VolumePtr volume_, std::string root_path_, std::string part_dir_, DiskTransactionPtr transaction_)
-    : DataPartStorageOnDiskBase(std::move(volume_), std::move(root_path_), std::move(part_dir_), std::move(transaction_))
+    VolumePtr volume_,
+    std::string root_path_,
+    std::string part_dir_,
+    DiskTransactionPtr transaction_)
+    : DataPartStorageOnDiskBase(
+        std::move(volume_), std::move(root_path_), std::move(part_dir_), std::move(transaction_))
 {
 }
 
 MutableDataPartStoragePtr DataPartStorageOnDiskFull::create(
-    VolumePtr volume_, std::string root_path_, std::string part_dir_, bool /*initialize_*/) const
+    VolumePtr volume_,
+    std::string root_path_,
+    std::string part_dir_,
+    bool /*initialize_*/) const
 {
-    return std::make_shared<DataPartStorageOnDiskFull>(std::move(volume_), std::move(root_path_), std::move(part_dir_));
+    return std::make_shared<DataPartStorageOnDiskFull>(
+        std::move(volume_), std::move(root_path_), std::move(part_dir_));
 }
 
-MutableDataPartStoragePtr DataPartStorageOnDiskFull::getProjection(const std::string & name, bool use_parent_transaction) // NOLINT
+namespace
 {
-    return std::shared_ptr<DataPartStorageOnDiskFull>(new DataPartStorageOnDiskFull(volume, std::string(fs::path(root_path) / part_dir), name, use_parent_transaction ? transaction : nullptr));
+    std::pair<std::string, std::string> getProjectionStorageRootAndDir(
+        const std::string & root_path,
+        const std::string & part_dir,
+        const std::string & name,
+        IDataPartStorage::ProjectionStorageFormat format)
+    {
+        switch (format)
+        {
+            case IDataPartStorage::ProjectionStorageFormat::LEGACY_NESTED:
+                return {fs::path(root_path) / part_dir, name};
+            case IDataPartStorage::ProjectionStorageFormat::FLAT:
+                return {root_path, part_dir + "." + name};
+            default:
+                throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected projection storage format: {}", static_cast<int>(format));
+        }
+    }
 }
 
-DataPartStoragePtr DataPartStorageOnDiskFull::getProjection(const std::string & name) const
+IDataPartStorage::ProjectionStorageFormat DataPartStorageOnDiskFull::detectProjectionAndItsFormat(const std::string & name) const
 {
-    return std::make_shared<DataPartStorageOnDiskFull>(volume, std::string(fs::path(root_path) / part_dir), name);
+    const auto disk = volume->getDisk();
+
+    for (auto format : {ProjectionStorageFormat::LEGACY_NESTED, ProjectionStorageFormat::FLAT})
+    {
+        const auto [proj_root, proj_dir] = getProjectionStorageRootAndDir(root_path, part_dir, name, format);
+        if (disk->existsDirectory(fs::path(proj_root) / proj_dir))
+            return format;
+    }
+
+    return ProjectionStorageFormat::NONE;
+}
+
+bool DataPartStorageOnDiskFull::hasProjection(const std::string & name)
+{
+    return detectProjectionAndItsFormat(name) != ProjectionStorageFormat::NONE;
+}
+
+MutableDataPartStoragePtr DataPartStorageOnDiskFull::getProjection( // NOLINT
+    const std::string & name, bool use_parent_transaction, ProjectionStorageFormat creation_hint)
+{
+    /// Detect the layout from disk; if the projection doesn't exist yet, the caller is about to create
+    /// it, so use the requested layout.
+    ProjectionStorageFormat format = detectProjectionAndItsFormat(name);
+    if (format == ProjectionStorageFormat::NONE)
+        format = creation_hint;
+
+    auto [proj_root, proj_dir] = getProjectionStorageRootAndDir(root_path, part_dir, name, format);
+    return std::shared_ptr<DataPartStorageOnDiskFull>(new DataPartStorageOnDiskFull(
+        volume,
+        std::move(proj_root),
+        std::move(proj_dir),
+        use_parent_transaction ? transaction : nullptr));
+}
+
+DataPartStoragePtr DataPartStorageOnDiskFull::getProjection(const std::string & name, ProjectionStorageFormat creation_hint) const
+{
+    ProjectionStorageFormat format = detectProjectionAndItsFormat(name);
+    if (format == ProjectionStorageFormat::NONE)
+        format = creation_hint;
+
+    auto [proj_root, proj_dir] = getProjectionStorageRootAndDir(root_path, part_dir, name, format);
+    return std::make_shared<DataPartStorageOnDiskFull>(
+        volume,
+        std::move(proj_root),
+        std::move(proj_dir));
 }
 
 bool DataPartStorageOnDiskFull::exists() const
@@ -221,9 +291,10 @@ void DataPartStorageOnDiskFull::copyFileFrom(const IDataPartStorage & source, co
         getReadSettings());
 }
 
-void DataPartStorageOnDiskFull::createProjection(const std::string & name)
+void DataPartStorageOnDiskFull::createProjection(const std::string & name, ProjectionStorageFormat format)
 {
-    executeWriteOperation([&](auto & disk) { disk.createDirectory(fs::path(root_path) / part_dir / name); });
+    const auto [proj_root, proj_dir] = getProjectionStorageRootAndDir(root_path, part_dir, name, format);
+    executeWriteOperation([&](auto & disk) { disk.createDirectory(fs::path(proj_root) / proj_dir); });
 }
 
 void DataPartStorageOnDiskFull::beginTransaction()

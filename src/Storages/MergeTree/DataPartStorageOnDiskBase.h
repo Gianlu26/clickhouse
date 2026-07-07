@@ -17,7 +17,12 @@ class PackedFilesWriter;
 class DataPartStorageOnDiskBase : public IDataPartStorage
 {
 public:
-    DataPartStorageOnDiskBase(VolumePtr volume_, std::string root_path_, std::string part_dir_);
+    DataPartStorageOnDiskBase(
+        VolumePtr volume_,
+        std::string root_path_,
+        std::string part_dir_);
+
+    DataPartProjectionIteratorPtr iterateProjections(bool include_temp) const override;
 
     std::string getFullPath() const override;
     std::string getRelativePath() const override;
@@ -178,8 +183,17 @@ public:
 
 protected:
 
-    DataPartStorageOnDiskBase(VolumePtr volume_, std::string root_path_, std::string part_dir_, DiskTransactionPtr transaction_);
-    virtual MutableDataPartStoragePtr create(VolumePtr volume_, std::string root_path_, std::string part_dir_, bool initialize_) const = 0;
+    DataPartStorageOnDiskBase(
+        VolumePtr volume_,
+        std::string root_path_,
+        std::string part_dir_,
+        DiskTransactionPtr transaction_);
+
+    virtual MutableDataPartStoragePtr create(
+        VolumePtr volume_,
+        std::string root_path_,
+        std::string part_dir_,
+        bool initialize_) const = 0;
 
     /// Lazily load the per-part skp_idx.packed archive (if any), reading it as a standalone disk
     /// file. Subsequent calls return the cached reader, or nullptr when there is no such file --
