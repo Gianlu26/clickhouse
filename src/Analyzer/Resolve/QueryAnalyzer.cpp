@@ -6029,6 +6029,17 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
     if (replace_transformer_mappings.empty())
         return;
 
+    /// Type-selective traversal, identical to the matcher-side `replace_identifiers_in_node`
+    /// (see resolveMatcher). It descends only into the node kinds that carry rewritable
+    /// identifier references in these clauses: function arguments and their window node, list
+    /// elements, a SortNode's sort EXPRESSION (not its WITH FILL FROM/TO/STEP children), and a
+    /// window node's ORDER BY / PARTITION BY. Anything else — in particular LAMBDA / QUERY /
+    /// UNION, which introduce their own name bindings, and SortNode fill bounds — is left
+    /// untouched. A generic getChildren() walk instead (a) rewrites lambda arguments and
+    /// subquery-local identifiers that collide with a REPLACE name (lambda arg -> `Expected
+    /// IDENTIFIER or COLUMN as lambda argument`; subquery-local -> changed subquery meaning),
+    /// and (b) rewrites WITH FILL FROM/TO/STEP, which the non-deferred path leaves bound to the
+    /// original key, making group_by_use_nulls observable outside nullability (#91119).
     std::function<void(QueryTreeNodePtr &)> replace_recursive = [&](QueryTreeNodePtr & current) -> void
     {
         if (!current)
@@ -6044,21 +6055,31 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
             }
         }
 
-        /// Do not descend into nested scopes. LAMBDA/QUERY/UNION introduce their own name
-        /// bindings (lambda arguments, subquery-local columns), so a REPLACE name that
-        /// collides with such a local identifier must NOT be rewritten there. Rewriting a
-        /// lambda argument yields `Expected IDENTIFIER or COLUMN as lambda argument`, and
-        /// rewriting a subquery-local identifier changes the subquery's meaning. This mirrors
-        /// the matcher-side `replace_identifiers_in_node`, which is type-selective and never
-        /// walks into these boundary nodes (#91119).
-        auto node_type = current->getNodeType();
-        if (node_type == QueryTreeNodeType::LAMBDA
-            || node_type == QueryTreeNodeType::QUERY
-            || node_type == QueryTreeNodeType::UNION)
-            return;
+        if (auto * function_node = current->as<FunctionNode>())
+        {
+            for (auto & arg : function_node->getArguments().getNodes())
+                replace_recursive(arg);
 
-        for (auto & child : current->getChildren())
-            replace_recursive(child);
+            if (function_node->getWindowNode())
+                replace_recursive(function_node->getWindowNode());
+        }
+        else if (auto * list_node = current->as<ListNode>())
+        {
+            for (auto & child_node : list_node->getNodes())
+                replace_recursive(child_node);
+        }
+        else if (auto * sort_node = current->as<SortNode>())
+        {
+            if (sort_node->getExpression())
+                replace_recursive(sort_node->getExpression());
+        }
+        else if (auto * window_node = current->as<WindowNode>())
+        {
+            if (window_node->hasOrderBy())
+                replace_recursive(window_node->getOrderByNode());
+            if (window_node->hasPartitionBy())
+                replace_recursive(window_node->getPartitionByNode());
+        }
     };
 
     auto rewrite_clause = [&](QueryTreeNodePtr & clause)

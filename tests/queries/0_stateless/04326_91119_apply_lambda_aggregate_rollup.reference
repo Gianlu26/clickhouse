@@ -102,3 +102,19 @@ UInt8
 1
 -- REPLACE name collides with a subquery-local column (wrong result before fix) ---
 1
+-- WITH FILL bound referencing a REPLACE column: sort expression rewrite is OK, FROM bound is not ---
+-- WITH FILL with constant bounds and a REPLACE sort key: both settings agree ---
+-5
+-4
+-3
+-2
+-1
+0
+-5
+-4
+-3
+-2
+-1
+0
+-- mixed lambda tuple(x, sum(x)): the non-aggregate x stays wrapped Nullable per-occurrence ---
+Tuple(Nullable(UInt64), UInt64)
