@@ -2148,21 +2148,32 @@ private:
             }
             else
             {
-                auto prefix = getIndexFileName(idx.name, idx.escape_filenames);
-                auto it = ctx->source_part->checksums.files.upper_bound(prefix);
-                while (it != ctx->source_part->checksums.files.end())
+                /// Hardlink the source part's index files and carry their checksums into the
+                /// new part's checksums explicitly: these files are hardlinked, not rewritten
+                /// by the writer, and finalizePart only assembles writer output plus
+                /// projections. Without this the preserved skp_idx_* files are missing from
+                /// checksums.txt and CHECK TABLE fails with UNEXPECTED_FILE_IN_DATA_PART.
+                ///
+                /// Resolve the exact per-substream data/mark filenames via getStreamNameOrHash
+                /// instead of scanning checksums by the raw skp_idx_<name> prefix: with
+                /// replace_long_file_name_to_hash (long / case-insensitive names) a substream
+                /// is stored under sipHash128String(stream_name), which the prefix scan never
+                /// reaches, so a long-named index would still be dropped by the full rewrite.
+                auto carry = [&](const String & stream_name, const String & extension)
                 {
-                    if (!startsWith(it->first, prefix))
-                        break;
+                    auto actual = IMergeTreeDataPart::getStreamNameOrHash(stream_name, extension, ctx->source_part->checksums);
+                    if (!actual)
+                        return;
+                    const String file_name = *actual + extension;
+                    entries_to_hardlink.insert(file_name);
+                    ctx->all_gathered_data.checksums.addFile(file_name, ctx->source_part->checksums.files.at(file_name));
+                };
 
-                    entries_to_hardlink.insert(it->first);
-                    /// The file is hardlinked, not rewritten by the writer, so its checksum
-                    /// must be carried into the new part's checksums explicitly. finalizePart
-                    /// only assembles writer output plus projections; without this the
-                    /// hardlinked skp_idx_* files are missing from checksums.txt and CHECK
-                    /// TABLE fails with UNEXPECTED_FILE_IN_DATA_PART.
-                    ctx->all_gathered_data.checksums.addFile(it->first, it->second);
-                    ++it;
+                for (const auto & substream : index_ptr->getSubstreams())
+                {
+                    const String stream_name = index_ptr->getFileName() + substream.suffix;
+                    carry(stream_name, substream.extension);
+                    carry(stream_name, ctx->mrk_extension);
                 }
             }
         }
