@@ -46,6 +46,8 @@ respectively. For processing `POST` requests, the remote server must support
 
 You can limit the maximum number of HTTP GET redirect hops using the [max_http_get_redirects](/operations/settings/settings#max_http_get_redirects) setting.
 
+When used with the `url` table function, the request can carry an HTTP request body produced by a constant string or a `SELECT` subquery. See the [body argument](/sql-reference/table-functions/url#sending-a-body) of the `url` table function for details.
+
 ## Wildcards with HTTP index pages {#wildcards-with-http-index-pages}
 
 When [allow_experimental_url_wildcard_from_index_pages](/operations/settings/settings.md#allow_experimental_url_wildcard_from_index_pages) is enabled, the `URL` table engine can expand wildcards by fetching HTTP index pages and extracting links from them.
