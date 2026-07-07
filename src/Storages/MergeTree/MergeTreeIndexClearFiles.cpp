@@ -75,6 +75,35 @@ SkipIndexClearFiles collectSkipIndexClearFiles(
     return result;
 }
 
+bool partHasSkipIndexFiles(const IMergeTreeDataPart & part, const MergeTreeIndexPtr & index)
+{
+    const auto & checksums = part.checksums;
+
+    /// Resolve candidate names from checksums only. That already covers hashed long names listed
+    /// in checksums, and archive members are looked up below by their plain names. Passing a
+    /// storage here would make `getSkipIndexSubstreamFileNames` call `existsFile`.
+    const NameSet candidates = getSkipIndexSubstreamFileNames({index}, part.getMarksFileExtension(), checksums, /*storage=*/nullptr);
+
+    for (const auto & file : candidates)
+        if (checksums.has(file))
+            return true;
+
+    /// Files bundled into `skp_idx.packed` are not listed in checksums individually, so look
+    /// inside the archive as well, but only if the part has one (the archive itself has a
+    /// checksums entry). For parts without an archive this function therefore does no IO at all;
+    /// for parts with one, the archive reader is opened once, cached on the storage, and later
+    /// lookups are answered from memory.
+    if (checksums.has(String(SKIP_INDICES_PACKED_FILENAME)))
+    {
+        if (const auto * disk_storage = dynamic_cast<const DataPartStorageOnDiskBase *>(&part.getDataPartStorage()))
+            for (const auto & file : candidates)
+                if (disk_storage->isFileInPackedSkipIndicesArchive(file))
+                    return true;
+    }
+
+    return false;
+}
+
 bool skipIndexHasFilesInPackedArchive(
     const IMergeTreeIndex & index,
     const DataPartStorageOnDiskBase * storage,

@@ -11,6 +11,7 @@ namespace DB
 
 class DataPartStorageOnDiskBase;
 class IDataPartStorage;
+class IMergeTreeDataPart;
 struct MergeTreeDataPartChecksums;
 
 struct SkipIndexClearFiles
@@ -35,6 +36,12 @@ SkipIndexClearFiles collectSkipIndexClearFiles(
     const String & mrk_extension,
     const MergeTreeDataPartChecksums & checksums,
     const IDataPartStorage & storage);
+
+/// True iff the part still contains any file of the skip index: substream data files, mark files,
+/// hashed long names, or files inside the `skp_idx.packed` archive. Answers from the part
+/// checksums and the cached archive listing without calling `existsFile`, so it is cheap enough
+/// to run during merge selection over every part.
+bool partHasSkipIndexFiles(const IMergeTreeDataPart & part, const MergeTreeIndexPtr & index);
 
 /// True iff any data or mark substream of the index lives in the source part's packed skip-index archive.
 bool skipIndexHasFilesInPackedArchive(
