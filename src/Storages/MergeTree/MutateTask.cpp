@@ -3118,7 +3118,11 @@ void updateIndicesToRecalculateAndDrop(std::shared_ptr<MutationContext> & ctx)
         if (!source_disk_storage)
             return false;
         const auto file_name = idx.getFileName();
-        for (const auto & sub : idx.getSubstreams())
+        /// Probe substreams present in the source part (getDeserializedFormat), not the writer's
+        /// current getSubstreams(): a legacy ".idx" minmax member is invisible to getSubstreams()
+        /// (reports only ".idx2") and would escape the archive_dirty check for a packed sibling.
+        for (const auto & sub : idx.getDeserializedFormat(
+                 source_part->checksums, file_name, &source_part->getDataPartStorage()).substreams)
         {
             if (source_disk_storage->isFileInPackedSkipIndicesArchive(file_name + sub.suffix + sub.extension))
                 return true;
@@ -3198,7 +3202,12 @@ void updateIndicesToRecalculateAndDrop(std::shared_ptr<MutationContext> & ctx)
 
                 auto index_ptr = index_factory.get(metadata_snapshot, index, *ctx->data->getSettings());
                 const String file_name = index_ptr->getFileName();
-                for (const auto & sub : index_ptr->getSubstreams())
+                /// Probe substreams present in the source part (getDeserializedFormat), not the
+                /// writer's current getSubstreams(): a surviving legacy ".idx" minmax member is
+                /// invisible to getSubstreams() (reports only ".idx2"), so it would not be
+                /// pre-loaded into the rebuilt archive and the index would be silently lost.
+                for (const auto & sub : index_ptr->getDeserializedFormat(
+                         source_part->checksums, file_name, &source_part->getDataPartStorage()).substreams)
                 {
                     const String data = file_name + sub.suffix + sub.extension;
                     if (source_disk_storage->isFileInPackedSkipIndicesArchive(data))
