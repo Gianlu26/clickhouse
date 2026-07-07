@@ -293,6 +293,8 @@ private:
 
         /// Current merge may or may not reduce number of rows. It's not known until the horizontal stage is finished.
         bool merge_may_reduce_rows{false};
+        /// Set only after `promise` has been fulfilled by the metadata-only CLEAR INDEX
+        /// replacement. Makes `execute` skip all remaining subtasks and stages.
         bool task_finished{false};
 
         // will throw an exception if merge was cancelled in any way.

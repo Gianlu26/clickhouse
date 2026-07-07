@@ -1488,8 +1488,13 @@ bool MergeTask::ExecuteAndFinalizeHorizontalPart::execute()
     if (res)
         return res;
 
+    /// The metadata-only CLEAR INDEX replacement completes the whole merge and fulfills the
+    /// promise already in the horizontal `prepare` subtask, so no further subtask may run.
     if (global_ctx->task_finished)
+    {
+        chassert(global_ctx->new_data_part == nullptr);
         return false;
+    }
 
     /// Move to the next subtask in an array of subtasks
     ++subtasks_iterator;
@@ -2772,8 +2777,14 @@ try
     if (current_stage->execute())
         return true;
 
+    /// The metadata-only CLEAR INDEX replacement completes the whole merge and fulfills the
+    /// promise already in the horizontal `prepare` subtask, so no further stage may run. This
+    /// also keeps `getContextForNextStage` from reading stage context that was never initialized.
     if (global_ctx->task_finished)
+    {
+        chassert(global_ctx->new_data_part == nullptr);
         return false;
+    }
 
     /// Stage is finished, need to initialize context for the next stage and update profile events.
 
