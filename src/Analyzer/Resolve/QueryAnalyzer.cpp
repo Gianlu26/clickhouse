@@ -6044,6 +6044,19 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
             }
         }
 
+        /// Do not descend into nested scopes. LAMBDA/QUERY/UNION introduce their own name
+        /// bindings (lambda arguments, subquery-local columns), so a REPLACE name that
+        /// collides with such a local identifier must NOT be rewritten there. Rewriting a
+        /// lambda argument yields `Expected IDENTIFIER or COLUMN as lambda argument`, and
+        /// rewriting a subquery-local identifier changes the subquery's meaning. This mirrors
+        /// the matcher-side `replace_identifiers_in_node`, which is type-selective and never
+        /// walks into these boundary nodes (#91119).
+        auto node_type = current->getNodeType();
+        if (node_type == QueryTreeNodeType::LAMBDA
+            || node_type == QueryTreeNodeType::QUERY
+            || node_type == QueryTreeNodeType::UNION)
+            return;
+
         for (auto & child : current->getChildren())
             replace_recursive(child);
     };

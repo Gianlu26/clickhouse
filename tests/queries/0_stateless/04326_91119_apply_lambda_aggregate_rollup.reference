@@ -95,3 +95,10 @@ Nullable(UInt16)
 Nullable(String)
 -- minOrNull over function-form APPLY-result grouping key (bad-cast before fix) ---
 UInt8
+-- REPLACE name collides with a lambda argument in WHERE (crashed before fix) ---
+1
+-- REPLACE name collides with a lambda argument under ROLLUP (crashed before fix) ---
+1
+1
+-- REPLACE name collides with a subquery-local column (wrong result before fix) ---
+1

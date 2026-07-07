@@ -130,3 +130,17 @@ SELECT '-- function-form APPLY result as grouping key is Nullable ---';
 SELECT toTypeName(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
 SELECT '-- minOrNull over function-form APPLY-result grouping key (bad-cast before fix) ---';
 SELECT minOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
+
+-- The deferred SELECT * REPLACE rewrite must NOT descend into nested scopes
+-- (LAMBDA / QUERY / UNION). Those introduce their own name bindings, so a
+-- REPLACE name that collides with a lambda argument or a subquery-local column
+-- must be left alone there, exactly like the matcher-side rewrite. Rewriting a
+-- lambda argument raises `Expected IDENTIFIER or COLUMN as lambda argument`;
+-- rewriting a subquery-local identifier silently changes the subquery's result
+-- (#91119).
+SELECT '-- REPLACE name collides with a lambda argument in WHERE (crashed before fix) ---';
+SELECT * REPLACE (1 AS c) FROM (SELECT number AS c FROM numbers(1)) WHERE arrayMap(c -> c + 1, [1]) = [2] GROUP BY GROUPING SETS ((), (c)) ORDER BY c NULLS LAST;
+SELECT '-- REPLACE name collides with a lambda argument under ROLLUP (crashed before fix) ---';
+SELECT * REPLACE (1 AS c) FROM (SELECT number AS c FROM numbers(2)) WHERE arrayMap(c -> c + 1, [1, 2]) = [2, 3] GROUP BY c WITH ROLLUP ORDER BY c NULLS LAST;
+SELECT '-- REPLACE name collides with a subquery-local column (wrong result before fix) ---';
+SELECT * REPLACE (1 AS c) FROM (SELECT number AS c FROM numbers(1)) WHERE (SELECT max(c) FROM (SELECT number + 50 AS c FROM numbers(3))) = 52 GROUP BY GROUPING SETS ((), (c)) ORDER BY c NULLS LAST;
