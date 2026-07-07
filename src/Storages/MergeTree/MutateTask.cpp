@@ -2156,6 +2156,12 @@ private:
                         break;
 
                     entries_to_hardlink.insert(it->first);
+                    /// The file is hardlinked, not rewritten by the writer, so its checksum
+                    /// must be carried into the new part's checksums explicitly. finalizePart
+                    /// only assembles writer output plus projections; without this the
+                    /// hardlinked skp_idx_* files are missing from checksums.txt and CHECK
+                    /// TABLE fails with UNEXPECTED_FILE_IN_DATA_PART.
+                    ctx->all_gathered_data.checksums.addFile(it->first, it->second);
                     ++it;
                 }
             }
