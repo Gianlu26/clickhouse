@@ -179,8 +179,12 @@ public:
     /// Drop the table's underlying files. `commit` is the caller's commit point (catalog entry
     /// removal) and must be invoked exactly once. Iceberg deletes data files first, runs `commit`,
     /// then deletes the metadata anchor last, so a failure before `commit` leaves the table fully
-    /// reconstructable and retryable. The default (non-Iceberg / no-op cleanup) just runs `commit`.
-    virtual void drop(ContextPtr, const std::function<void()> & commit) { commit(); }
+    /// reconstructable and retryable. When `best_effort` is set the caller reattaches the table on
+    /// any thrown exception (self-managed DatabaseOnDisk / DatabaseMemory), so once deletion has
+    /// started, per-object failures are logged and swallowed instead of propagated: a partially
+    /// deleted table must not be rolled back into service. The default (non-Iceberg / no-op
+    /// cleanup) just runs `commit`.
+    virtual void drop(ContextPtr, const std::function<void()> & commit, bool /*best_effort*/) { commit(); }
 
     virtual ObjectStorageType getObjectStorageType() const { return ObjectStorageType::None; }
 

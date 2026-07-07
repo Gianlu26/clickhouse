@@ -837,7 +837,15 @@ void StorageObjectStorage::drop()
         }
     };
 
-    configuration->drop(drop_context, commit);
+    /// Self-managed tables (no catalog) live in databases that treat drop() as transactional and
+    /// reattach the table on any thrown exception (DatabaseOnDisk / DatabaseMemory / DatabaseOrdinary).
+    /// Since drop() irreversibly deletes files, a thrown exception after deletion has started would
+    /// roll a partially deleted table back into service (corruption), so this path deletes
+    /// best-effort: post-delete failures are logged and swallowed rather than propagated. The
+    /// catalog-backed path (DatabaseDataLake) does not reattach; there failures propagate so the
+    /// DROP stays retryable via the surviving catalog entry and metadata anchor.
+    const bool best_effort_cleanup = catalog == nullptr;
+    configuration->drop(drop_context, commit, best_effort_cleanup);
 }
 
 std::unique_ptr<ReadBufferIterator> StorageObjectStorage::createReadBufferIterator(

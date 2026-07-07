@@ -1338,7 +1338,7 @@ SinkToStoragePtr IcebergMetadata::write(
     }
 }
 
-void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & commit)
+void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & commit, bool best_effort)
 {
     if (!context->getSettingsRef()[Setting::iceberg_delete_data_on_drop].value)
     {
@@ -1349,7 +1349,35 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
 
     /// Empty prefix: listFiles keys on `path / prefix`, so the prefix must be empty to enumerate
     /// everything under the table path (passing table_path here too matches nothing).
+    /// This runs before any deletion, so a throw here leaves the table untouched and is safe to
+    /// propagate even on the best_effort path (the caller reattaches an intact table).
     auto files = listFiles(*object_storage, persistent_components.table_path, "", "");
+
+    /// After the first object is deleted the table is no longer self-consistent. Self-managed
+    /// callers (DatabaseOnDisk / DatabaseMemory) reattach the table on any thrown drop(), so on
+    /// that path (best_effort) a later per-object failure must be logged and swallowed rather than
+    /// propagated: rethrowing would roll a partially deleted table back into service (corruption).
+    /// On the catalog path (best_effort = false) failures propagate so the DROP stays retryable via
+    /// the surviving catalog entry and metadata anchor.
+    auto remove_object = [&](const String & file, const char * kind)
+    {
+        try
+        {
+            LOG_DEBUG(log, "Deleting Iceberg {} file on drop: {}", kind, file);
+            object_storage->removeObjectIfExists(StoredObject(file));
+        }
+        catch (...)
+        {
+            if (!best_effort)
+                throw;
+            LOG_WARNING(
+                log,
+                "Best-effort Iceberg drop: ignoring failure to delete {} file {}: {}",
+                kind,
+                file,
+                getCurrentExceptionMessage(/* with_stacktrace */ false));
+        }
+    };
 
     /// Delete data and manifest files first but keep the metadata anchor. A DROP retry
     /// reconstructs IcebergMetadata from that anchor (DatabaseDataLake copies its location into
@@ -1367,22 +1395,35 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
             metadata_files.push_back(file);
             continue;
         }
-        LOG_DEBUG(log, "Deleting Iceberg data file on drop: {}", file);
-        object_storage->removeObjectIfExists(StoredObject(file));
+        remove_object(file, "data");
     }
 
     /// Remove the catalog entry: the commit point of the drop. Everything above is retryable
     /// (table still registered, metadata anchor intact); once this succeeds the table is gone.
-    commit();
+    /// On the best_effort path the caller reattaches on a throw, so swallow a commit failure too:
+    /// data is already gone, resurrecting the table would leave it corrupted.
+    if (best_effort)
+    {
+        try
+        {
+            commit();
+        }
+        catch (...)
+        {
+            LOG_WARNING(
+                log,
+                "Best-effort Iceberg drop: ignoring failure at commit point: {}",
+                getCurrentExceptionMessage(/* with_stacktrace */ false));
+        }
+    }
+    else
+        commit();
 
     /// Delete the metadata anchor last. The table is already unregistered here, so a failure only
     /// orphans the small metadata file(s) (the data is already gone) without affecting the
     /// correctness or completeness of the drop.
     for (const auto & file : metadata_files)
-    {
-        LOG_DEBUG(log, "Deleting Iceberg metadata file on drop: {}", file);
-        object_storage->removeObjectIfExists(StoredObject(file));
-    }
+        remove_object(file, "metadata");
 }
 
 ColumnMapperPtr IcebergMetadata::getColumnMapperForObject(ObjectInfoPtr object_info) const
