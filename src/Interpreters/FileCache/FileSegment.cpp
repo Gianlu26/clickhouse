@@ -1,3 +1,5 @@
+#include "config.h"
+
 #include <Interpreters/FileCache/FileSegment.h>
 
 #include <filesystem>
@@ -641,6 +643,13 @@ bool FileSegment::reserve(
         chassert(reserved_size >= current_downloaded_size);
     }
 
+#if USE_ROCKSDB
+    /// Capture before `tryReserve` below mutates `reserved_size`: this is the first reservation
+    /// for the segment when nothing has been reserved or downloaded yet. `reserved_size` is always
+    /// `>= current_downloaded_size` (checked above), so `reserved_size == 0` means no prior reservation.
+    const bool is_first_reservation = (current_downloaded_size == 0 && reserved_size == 0);
+#endif
+
     chassert(range().size() >= reserved_size);
 
     if (reserved_size > current_downloaded_size)
@@ -692,9 +701,37 @@ bool FileSegment::reserve(
         *this, size_to_reserve, *reserve_stat, *getKeyMetadata()->origin, lock_wait_timeout_milliseconds, failure_reason);
 
     if (!reserved)
+    {
         setDownloadFailedUnlocked(lock());
+        return false;
+    }
 
-    return reserved;
+#if USE_ROCKSDB
+    /// Register in RocksDB index on first successful reservation, not at segment creation.
+    /// Many EMPTY segments are never downloaded (unused prefetches, LIMIT in query, etc.),
+    /// so deferring avoids redundant contention on creation/removal of empty segments.
+    if (is_first_reservation)
+    {
+        try
+        {
+            if (auto index = cache->getRocksDBIndex())
+            {
+                /// Put the index entry and set `added_to_rocksdb` atomically under `FileSegmentGuard::Lock`
+                /// so concurrent readers (e.g. `assertCorrectnessUnlocked`) never observe
+                /// the RocksDB row without the matching in-memory flag.
+                auto lk = lock();
+                index->put(file_key, offset(), /* size */ -1, *getKeyMetadata()->origin, /* is_new_entry */ true);
+                added_to_rocksdb = true;
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLog(), "Failed to add entry to RocksDB index");
+        }
+    }
+#endif
+
+    return true;
 }
 
 void FileSegment::setDownloadedUnlocked(const FileSegmentGuard::Lock & lock)
@@ -712,6 +749,21 @@ void FileSegment::setDownloadedUnlocked(const FileSegmentGuard::Lock & lock)
 
     chassert(downloaded_size > 0);
     chassert(fs::file_size(getPath()) == downloaded_size);
+
+#if USE_ROCKSDB
+    try
+    {
+        if (auto index = cache->getRocksDBIndex())
+        {
+            index->put(file_key, offset(), static_cast<Int64>(downloaded_size), *getKeyMetadata()->origin, /* is_new_entry */ !added_to_rocksdb);
+            added_to_rocksdb = true;
+        }
+    }
+    catch (...)
+    {
+        tryLogCurrentException(getLog(), "Failed to update entry in RocksDB index");
+    }
+#endif
 }
 
 void FileSegment::setDownloadFailed()
@@ -821,12 +873,30 @@ void FileSegment::shrinkFileSegmentToDownloadedSize(const LockedKey & locked_key
     if (downloaded_size == result_size)
     {
         setDownloadState(State::DOWNLOADED, lock);
+
+#if USE_ROCKSDB
+        try
+        {
+            if (auto index = cache->getRocksDBIndex())
+            {
+                index->put(file_key, offset(), static_cast<Int64>(downloaded_size), *getKeyMetadata()->origin, /* is_new_entry */ !added_to_rocksdb);
+                added_to_rocksdb = true;
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLog(), "Failed to update entry in RocksDB index");
+        }
+#endif
+
         /// Terminal state: free the download-only state so it is not leaked on an
         /// already-cached segment (and to uphold the `!download_data` invariant).
         resetDownloadDataUnlocked(lock);
     }
     else
+    {
         setDownloadState(State::PARTIALLY_DOWNLOADED, lock);
+    }
 
     segment_range.right = segment_range.left + result_size - 1;
 }
@@ -1193,6 +1263,32 @@ bool FileSegment::assertCorrectnessUnlocked(const FileSegmentGuard::Lock & lock)
         }
     }
 
+#if USE_ROCKSDB
+    if (cache)
+    {
+        if (auto index = cache->getRocksDBIndex())
+        {
+            bool in_rocksdb = index->exists(file_key, offset());
+
+            if (reserved_size == 0)
+            {
+                chassert(!added_to_rocksdb);
+                chassert(!in_rocksdb);
+            }
+            else if (added_to_rocksdb)
+                chassert(in_rocksdb);
+            else
+                chassert(!in_rocksdb);
+
+            if (download_state == State::DETACHED)
+            {
+                chassert(!added_to_rocksdb);
+                chassert(!in_rocksdb);
+            }
+        }
+    }
+#endif
+
     return true;
 }
 
@@ -1280,6 +1376,28 @@ void FileSegment::detach(const FileSegmentGuard::Lock & lock, const LockedKey &)
     if (!getDownloaderUnlocked(lock).empty())
         resetDownloaderUnlocked(lock);
     setDetachedState(lock);
+
+#if USE_ROCKSDB
+    /// Remove from RocksDB index BEFORE the file is deleted from disk.
+    /// If a crash happens between index removal and file deletion,
+    /// the worst case is an orphaned file (leaked disk space),
+    /// which is safer than a stale index entry pointing to a missing file.
+    if (added_to_rocksdb)
+    {
+        try
+        {
+            if (auto index = cache->getRocksDBIndex())
+            {
+                index->remove(file_key, offset());
+                added_to_rocksdb = false;
+            }
+        }
+        catch (...)
+        {
+            tryLogCurrentException(getLog(), "Failed to remove entry from RocksDB index");
+        }
+    }
+#endif
 }
 
 void FileSegment::increasePriority()
