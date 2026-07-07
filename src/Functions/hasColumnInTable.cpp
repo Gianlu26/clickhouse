@@ -119,15 +119,19 @@ ColumnPtr FunctionHasColumnInTable::executeImpl(const ColumnsWithTypeAndName & a
     if (table_name.empty())
         throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table name is empty");
 
+    /// Require the caller to hold SHOW_COLUMNS on the named database.table, checked against the
+    /// caller's own rights before anything is resolved. This gates both the local and the remote
+    /// path: without it, an unprivileged user could pass a non-loopback host/IP that resolves to
+    /// this server (not matched by isLocalAddress), route through the remote branch which connects
+    /// as "default", and recover the same column/existence information the local check blocks.
+    /// Checking the raw names first also avoids an existence oracle (denial does not depend on the
+    /// table/database existing). SHOW_COLUMNS is the same grant required by DESCRIBE and SHOW CREATE TABLE.
+    getContext()->checkAccess(AccessType::SHOW_COLUMNS, database_name, table_name);
+
     bool has_column = false;
     bool has_alias_column = false;
     if (host_name.empty())
     {
-        /// Check access on the raw names before resolving the table, so denial does not
-        /// depend on the table/database existing (no existence oracle). SHOW_COLUMNS is the
-        /// same grant required by DESCRIBE and SHOW CREATE TABLE.
-        getContext()->checkAccess(AccessType::SHOW_COLUMNS, database_name, table_name);
-
         // FIXME this (probably) needs a non-constant access to query context,
         // because it might initialized a storage. Ideally, the tables required
         // by the query should be initialized at an earlier stage.
