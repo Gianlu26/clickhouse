@@ -6063,6 +6063,12 @@ void QueryAnalyzer::applyReplaceTransformersToUnresolvedClauses(QueryNode & quer
         rewrite_clause(query_node_typed.getOrderByNode());
     if (query_node_typed.hasLimitBy())
         rewrite_clause(query_node_typed.getLimitByNode());
+    /// Named WINDOW definitions (e.g. `WINDOW w AS (ORDER BY col)`) are resolved by
+    /// resolveWindowNodeList after this helper runs, so their `col` references are still
+    /// unresolved identifiers here and must be rewritten too. Without this the deferred path
+    /// ranks by the original key while the non-deferred path ranks by the replacement (#91119).
+    if (query_node_typed.hasWindow())
+        rewrite_clause(query_node_typed.getWindowNode());
 }
 
 void QueryAnalyzer::resolveQuery(const QueryTreeNodePtr & query_node, IdentifierResolveScope & scope)

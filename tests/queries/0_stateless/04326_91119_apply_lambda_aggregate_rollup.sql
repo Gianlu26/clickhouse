@@ -111,3 +111,22 @@ SELECT '-- DISTINCT * APPLY isNull, GROUPING SETS, minSimpleState (fuzzer shape)
 SELECT minSimpleState(*) FROM (SELECT DISTINCT * APPLY isNull FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
 SELECT '-- lambda-form APPLY result as grouping key is Nullable ---';
 SELECT toTypeName(*) FROM (SELECT * APPLY x -> x + 1 FROM (SELECT 1::UInt8 AS c) GROUP BY GROUPING SETS ((), (1)));
+
+-- A named WINDOW definition (`WINDOW w AS (...)`) is resolved after the deferred
+-- projection pass, so its `col` references are still unresolved identifiers when the
+-- SELECT * REPLACE rewrite runs. The rewrite must reach the window node too, otherwise
+-- the deferred group_by_use_nulls path ranks by the original key while the normal path
+-- ranks by the replacement (#91119). Each pair below must match.
+SELECT '-- REPLACE reference in named WINDOW ORDER BY under GROUPING SETS ---';
+SELECT * REPLACE (-c AS c), row_number() OVER w FROM (SELECT number AS c FROM numbers(4)) GROUP BY GROUPING SETS ((), (c)) WINDOW w AS (ORDER BY c) ORDER BY c;
+SELECT '-- REPLACE reference in named WINDOW PARTITION BY under GROUPING SETS ---';
+SELECT * REPLACE (c % 2 AS c), count() OVER w FROM (SELECT number AS c FROM numbers(6)) GROUP BY GROUPING SETS ((), (c)) WINDOW w AS (PARTITION BY c) ORDER BY c;
+
+-- A function-form APPLY transformer whose transformed expression itself becomes the
+-- GROUP BY key: the key shape is `toTypeName(c)`, not bare `c`. The APPLY result must
+-- still be wrapped Nullable so a consuming aggregate (minOrNull) does not bad-cast the
+-- runtime Nullable(String) column against a non-Nullable analyzer type (#91119).
+SELECT '-- function-form APPLY result as grouping key is Nullable ---';
+SELECT toTypeName(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
+SELECT '-- minOrNull over function-form APPLY-result grouping key (bad-cast before fix) ---';
+SELECT minOrNull(*) FROM (SELECT * APPLY toTypeName FROM (SELECT 1 AS c) GROUP BY GROUPING SETS ((), (1)));
