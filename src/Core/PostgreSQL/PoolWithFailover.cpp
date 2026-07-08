@@ -192,7 +192,8 @@ ConnectionHolderPtr PoolWithFailover::get()
                 }
                 catch (const pqxx::broken_connection & pqxx_error)
                 {
-                    LOG_ERROR(log, "Connection error: {}", pqxx_error.what());
+                    /// The failure is propagated to the caller, who decides how severe it is.
+                    LOG_WARNING(log, "Connection error: {}", pqxx_error.what());
                     error_message = PreformattedMessage::create(
                         "Try {}. Connection to {} failed with error: {}\n",
                         try_idx + 1, DB::backQuote(replica->connection_info.host_port), pqxx_error.what());

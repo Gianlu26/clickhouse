@@ -133,7 +133,7 @@ DatabaseTablesIteratorPtr DatabasePostgreSQL::getTablesIterator(ContextPtr local
     }
     catch (...)
     {
-        tryLogCurrentException(__PRETTY_FUNCTION__);
+        tryLogCurrentException(__PRETTY_FUNCTION__, "", LogsLevel::warning);
     }
 
     return std::make_unique<DatabaseTablesSnapshotIterator>(tables, database_name);
@@ -368,7 +368,7 @@ void DatabasePostgreSQL::removeOutdatedTables()
     }
     catch (...)
     {
-        tryLogCurrentException(__PRETTY_FUNCTION__);
+        tryLogCurrentException(__PRETTY_FUNCTION__, "", LogsLevel::warning);
 
         /** Avoid repeated interrupting other normal routines (they acquire locks!)
           * for the case of unavailable connection, since it is possible to be

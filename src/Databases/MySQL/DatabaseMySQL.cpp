@@ -105,12 +105,12 @@ DatabaseMySQL::DatabaseMySQL(
     {
         if (attach)
         {
-            tryLogCurrentException("DatabaseMySQL");
+            tryLogCurrentException("DatabaseMySQL", "", LogsLevel::warning);
         }
 #if CLICKHOUSE_CLOUD
         else if (SharedDatabaseCatalog::initialized() && !SharedDatabaseCatalog::isInitialQuery(context_))
         {
-            tryLogCurrentException("DatabaseMySQL");
+            tryLogCurrentException("DatabaseMySQL", "", LogsLevel::warning);
         }
 #endif
         else
@@ -193,7 +193,7 @@ ASTPtr DatabaseMySQL::getCreateTableQueryImpl(const String & table_name, Context
                             backQuote(table_name), getCurrentExceptionMessage(true));
         }
 
-        tryLogCurrentException(__PRETTY_FUNCTION__);
+        tryLogCurrentException(__PRETTY_FUNCTION__, "", LogsLevel::warning);
     }
 
     if (!local_tables_cache.contains(table_name))
