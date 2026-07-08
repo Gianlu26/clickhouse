@@ -43,6 +43,28 @@ The status of the dictionary can be checked by querying the `system.dictionaries
 SELECT name, status FROM system.dictionaries;
 ```
 
+## SYSTEM UNLOAD DICTIONARY {#unload-dictionary}
+
+Unloads a dictionary `dictionary_name` to release its memory. The dictionary is lazy-reloaded when necessary again.
+
+```sql
+SYSTEM UNLOAD DICTIONARY [ON CLUSTER cluster_name] dictionary_name
+```
+
+The status of the dictionary can be checked by querying the `system.dictionaries` table.
+
+```sql
+SELECT name, status FROM system.dictionaries;
+```
+
+## SYSTEM UNLOAD DICTIONARIES {#unload-dictionaries}
+
+The `SYSTEM UNLOAD DICTIONARIES` query unloads all dictionaries with a `LOADED` status (see the `status` column of [`system.dictionaries`](/operations/system-tables/dictionaries)), i.e dictionaries that have been successfully loaded before.
+
+```sql
+SYSTEM UNLOAD DICTIONARIES [ON CLUSTER cluster_name]
+```
+
 ## SYSTEM RELOAD MODELS {#reload-models}
 
 :::note
