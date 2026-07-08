@@ -31,3 +31,23 @@ SELECT * FROM format(CSV, 'x Tuple(Nullable(Int32), Int32)', $$"(NULL,1)"$$) SET
 SELECT 'plain column null_as_default';
 SELECT * FROM format(CSV, 'x Int32', $$\N
 7$$) ORDER BY x;
+
+-- Outer Nullable(Tuple(...)) with enable_nullable_tuple_type = 1: a leading NULL element
+-- (\N followed by the tuple delimiter) must not be mistaken for the whole Tuple being NULL,
+-- while a bare \N at the end of the record is the whole Tuple being NULL.
+SELECT 'outer nullable tuple';
+SELECT * FROM format(CSV, 'x Nullable(Tuple(Nullable(Int32), Int32))', $$\N
+\N,2
+3,4$$) SETTINGS enable_nullable_tuple_type = 1;
+
+-- Outer Nullable(Tuple(...)) with a LowCardinality(Nullable(String)) leading element.
+SELECT 'outer nullable tuple lc element';
+SELECT * FROM format(CSV, 'x Nullable(Tuple(LowCardinality(Nullable(String)), Int32))', $$\N,1$$) SETTINGS enable_nullable_tuple_type = 1;
+
+-- input_format_csv_use_default_on_bad_values = 1 must not pre-strip a separate-column Tuple
+-- to a single CSV field, so the leading NULL element still round-trips.
+SELECT 'use_default_on_bad_values, non-nullable tuple';
+SELECT * FROM format(CSV, 'x Tuple(Nullable(Int32), Int32)', $$\N,1$$) SETTINGS input_format_csv_use_default_on_bad_values = 1;
+
+SELECT 'use_default_on_bad_values, outer nullable tuple';
+SELECT * FROM format(CSV, 'x Nullable(Tuple(Nullable(Int32), Int32))', $$\N,1$$) SETTINGS enable_nullable_tuple_type = 1, input_format_csv_use_default_on_bad_values = 1;

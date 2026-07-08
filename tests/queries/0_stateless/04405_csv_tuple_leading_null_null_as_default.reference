@@ -14,3 +14,13 @@ separate_columns=0
 plain column null_as_default
 0
 7
+outer nullable tuple
+\N
+(NULL,2)
+(3,4)
+outer nullable tuple lc element
+(NULL,1)
+use_default_on_bad_values, non-nullable tuple
+(NULL,1)
+use_default_on_bad_values, outer nullable tuple
+(NULL,1)

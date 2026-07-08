@@ -2,6 +2,7 @@
 #include <DataTypes/Serializations/SerializationNullable.h>
 #include <DataTypes/Serializations/SerializationNumber.h>
 #include <DataTypes/Serializations/SerializationNamed.h>
+#include <DataTypes/Serializations/SerializationTuple.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/NullableUtils.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -713,6 +714,14 @@ ReturnType deserializeTextCSVImpl(IColumn & column, ReadBuffer & istr, const For
         nested_serialization->deserializeTextCSV(nested_column, buf, settings);
     };
 
+    /// A Tuple nested inside Nullable is serialized into separate CSV columns, so a leading NULL
+    /// element renders as `\N` followed by the tuple delimiter, e.g. `\N,1` for
+    /// `Nullable(Tuple(Nullable(Int32), Int32))`. That is one element's NULL, not the whole Tuple
+    /// being NULL. Only a `\N` at the end of the record (eof/CR/LF) means the whole Tuple is NULL.
+    /// So for separate-column Tuples the delimiter must NOT be treated as a whole-column NULL marker.
+    const auto * tuple_serialization = typeid_cast<const SerializationTuple *>(nested_serialization.get());
+    const bool is_separate_tuple = tuple_serialization && settings.csv.deserialize_separate_columns_into_tuple;
+
     const String & null_representation = settings.csv.null_representation;
     if (istr.eof() || (!null_representation.empty() && *istr.position() != null_representation[0]))
     {
@@ -723,10 +732,11 @@ ReturnType deserializeTextCSVImpl(IColumn & column, ReadBuffer & istr, const For
     /// Check if we have enough data in buffer to check if it's a null.
     if (settings.csv.custom_delimiter.empty() && istr.available() > null_representation.size())
     {
-        auto check_for_null = [&null_representation, &settings](ReadBuffer & buf)
+        auto check_for_null = [&null_representation, &settings, is_separate_tuple](ReadBuffer & buf)
         {
             auto * pos = buf.position();
-            if (checkString(null_representation, buf) && (*buf.position() == settings.csv.delimiter || *buf.position() == '\r' || *buf.position() == '\n'))
+            if (checkString(null_representation, buf)
+                && ((*buf.position() == settings.csv.delimiter && !is_separate_tuple) || *buf.position() == '\r' || *buf.position() == '\n'))
                 return true;
             buf.position() = pos;
             return false;
@@ -738,7 +748,7 @@ ReturnType deserializeTextCSVImpl(IColumn & column, ReadBuffer & istr, const For
     /// Use PeekableReadBuffer to make a checkpoint before checking null
     /// representation and rollback if the check was failed.
     PeekableReadBuffer peekable_buf(istr, true);
-    auto check_for_null = [&null_representation, &settings](ReadBuffer & buf_)
+    auto check_for_null = [&null_representation, &settings, is_separate_tuple](ReadBuffer & buf_)
     {
         auto & buf = assert_cast<PeekableReadBuffer &>(buf_);
         buf.setCheckpoint();
@@ -755,7 +765,7 @@ ReturnType deserializeTextCSVImpl(IColumn & column, ReadBuffer & istr, const For
                     return true;
                 }
             }
-            else if (buf.eof() || *buf.position() == settings.csv.delimiter || *buf.position() == '\r' || *buf.position() == '\n')
+            else if (buf.eof() || (*buf.position() == settings.csv.delimiter && !is_separate_tuple) || *buf.position() == '\r' || *buf.position() == '\n')
                 return true;
         }
 

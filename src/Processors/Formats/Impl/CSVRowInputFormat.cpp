@@ -452,6 +452,26 @@ bool CSVFormatReader::readFieldImpl(ReadBuffer & istr, DB::IColumn & column, con
 
 bool CSVFormatReader::readFieldOrDefault(DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization)
 {
+    /// A Tuple serialized into separate CSV columns spans several fields (e.g. `\N,1`), so it
+    /// cannot be isolated with readCSVField (which stops at the first delimiter). Deserialize it
+    /// straight from the input buffer, keeping the tuple-aware lookahead in readFieldImpl usable,
+    /// and fall back to the default value only if parsing throws.
+    if (isTuple(removeNullable(type)) && format_settings.csv.deserialize_separate_columns_into_tuple)
+    {
+        size_t tuple_col_size = column.size();
+        try
+        {
+            return readFieldImpl(*buf, column, type, serialization);
+        }
+        catch (const Exception &)
+        {
+            if (column.size() == tuple_col_size + 1)
+                column.popBack(1);
+            column.insertDefault();
+            return false;
+        }
+    }
+
     String field;
     readCSVField(field, *buf, format_settings.csv);
     ReadBufferFromString tmp_buf(field);
