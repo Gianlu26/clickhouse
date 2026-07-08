@@ -90,7 +90,14 @@ void FiberStack::deallocate(boost::context::stack_context & sctx) const
     void * data = static_cast< char * >(sctx.sp) - sctx.size;
 
     if constexpr (guardPagesEnabled())
-        memoryGuardRemove(data, page_size);
+    {
+        /// deallocate() runs on boost's noexcept fiber-teardown path (~Fiber); a throw here
+        /// escapes as std::terminate. If the guard page cannot be lifted (e.g. mprotect
+        /// ENOMEM under VMA-map-count pressure) the page is still PROT_NONE, so returning it
+        /// to the allocator would risk a later fault -- leak this one stack instead.
+        if (!memoryGuardRemoveNoThrow(data, page_size))
+            return;
+    }
 
     ::free(data);
 }

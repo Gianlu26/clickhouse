@@ -24,6 +24,11 @@
 void memoryGuardInstall(void *addr, size_t len);
 /// Uses MADV_GUARD_REMOVE if available, or mprotect() if not
 void memoryGuardRemove(void *addr, size_t len);
+/// Same as memoryGuardRemove, but never throws. Returns false if the guard
+/// could not be removed (e.g. mprotect() failing with ENOMEM on a fragmented
+/// address space). Callers on destructor/no-throw teardown paths must use this
+/// so a failing syscall cannot escape as an exception and std::terminate.
+[[nodiscard]] bool memoryGuardRemoveNoThrow(void *addr, size_t len) noexcept;
 
 namespace Memory
 {

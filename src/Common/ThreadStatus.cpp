@@ -82,7 +82,13 @@ struct ThreadStack
     ~ThreadStack()
     {
         if constexpr (guardPagesEnabled())
-            memoryGuardRemove(data, getPageSize());
+        {
+            /// A destructor must not throw. If the guard page cannot be lifted the page is
+            /// still PROT_NONE, so returning it to the allocator would risk a later fault --
+            /// leak this stack instead. See FiberStack::deallocate for the same reasoning.
+            if (!memoryGuardRemoveNoThrow(data, getPageSize()))
+                return;
+        }
 
         free(data);
     }
