@@ -1,5 +1,6 @@
 #include <functional>
 #include <future>
+#include <stdexcept>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -121,16 +122,23 @@ TEST(ThreadGroupSwitcher, CallbackRunnerTaskDestroyedOnGroupOwningThread)
         ASSERT_EQ(getThreadName(), ThreadName::TCP_HANDLER);
 
         std::future<void> future;
+        try
         {
-            /// Build the task that threadPoolCallbackRunnerUnsafe would have scheduled, then let it be
-            /// destroyed here (never run) -- the same shared_ptr destruction that happens when
-            /// scheduleOrThrowOnError() throws and unwinding drops the not-yet-queued task. Use a real
-            /// (non-UNKNOWN) async-pool name so ~CallbackRunnerTask actually renames this thread; with
-            /// ThreadName::UNKNOWN the rename is a no-op and the name-restore path is not exercised.
+            /// Build the task that threadPoolCallbackRunnerUnsafe would have scheduled, then throw so the
+            /// task (the sole owner, standing in for the not-yet-queued job lambda) is destroyed DURING
+            /// UNWINDING -- exactly the state when scheduleOrThrowOnError() throws synchronously. The
+            /// destructor only borrows a group-owning thread while unwinding, so the drop must be an
+            /// unwind. Use a real (non-UNKNOWN) async-pool name so ~CallbackRunnerTask actually renames
+            /// this thread; UNKNOWN would make the rename a no-op and skip the name-restore path.
             detail::CallbackRunnerTask<void, std::function<void()>> task(
                 task_group, ThreadName::S3_COPY_POOL, std::function<void()>([]{}));
             future = task.promise.get_future();
-        } /// ~CallbackRunnerTask() runs here, on a thread that already owns query_group.
+            throw std::runtime_error("simulated scheduleOrThrowOnError failure");
+        } /// ~CallbackRunnerTask() runs while unwinding, on a thread that already owns query_group.
+        catch (const std::runtime_error & e)
+        {
+            EXPECT_STREQ(e.what(), "simulated scheduleOrThrowOnError failure");
+        }
 
         /// Must not have aborted, and the scheduling thread must still own its original group AND name --
         /// the switcher renamed it to the async-pool name while borrowing and must put both back.
@@ -169,11 +177,17 @@ TEST(ThreadGroupSwitcher, CallbackRunnerTaskRestoresUnknownNameOnGroupOwningThre
         ASSERT_EQ(getThreadName(), ThreadName::UNKNOWN);
 
         std::future<void> future;
+        try
         {
             detail::CallbackRunnerTask<void, std::function<void()>> task(
                 task_group, ThreadName::S3_COPY_POOL, std::function<void()>([]{}));
             future = task.promise.get_future();
-        } /// ~CallbackRunnerTask() borrows this UNKNOWN-named thread, renames it to S3_COPY_POOL.
+            throw std::runtime_error("simulated scheduleOrThrowOnError failure");
+        } /// ~CallbackRunnerTask() borrows this UNKNOWN-named thread while unwinding, renames it S3_COPY_POOL.
+        catch (const std::runtime_error & e)
+        {
+            EXPECT_STREQ(e.what(), "simulated scheduleOrThrowOnError failure");
+        }
 
         EXPECT_EQ(getCurrentThreadGroup(), query_group)
             << "~CallbackRunnerTask on a group-owning thread must restore that thread's group";
