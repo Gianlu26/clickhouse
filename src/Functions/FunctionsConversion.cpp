@@ -1,4 +1,5 @@
 #include <Functions/FunctionsConversion.h>
+#include <Interpreters/ProcessList.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 
@@ -19,6 +20,7 @@ namespace ErrorCodes
     extern const int LOGICAL_ERROR;
     extern const int NOT_IMPLEMENTED;
     extern const int SIZES_OF_ARRAYS_DONT_MATCH;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int TYPE_MISMATCH;
 }
 
@@ -49,6 +51,15 @@ ColumnUInt8::MutablePtr copyNullMap(ColumnPtr col)
         null_map->insertRangeFrom(col_nullable->getNullMapColumn(), 0, col_nullable->size());
     }
     return null_map;
+}
+
+void throwIfQueryCancelled(const QueryStatusPtr & query_status)
+{
+    /// checkTimeLimit() honors KILL QUERY and max_execution_time in both timeout overflow modes; it returns
+    /// false (instead of throwing) for `break`, which we turn into a hard stop since a half-converted value
+    /// is not a useful partial result. Mirrors FunctionBaseXXConversion.
+    if (query_status && !query_status->checkTimeLimit())
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded: elapsed time limit reached while converting a value");
 }
 
 }
@@ -1652,8 +1663,13 @@ FunctionCast::WrapperType FunctionCast::createObjectWrapper(const DataTypePtr & 
             FormatSettings format_settings = settings.format_settings;
             auto serialization = arguments[0].type->getDefaultSerialization();
             format_settings.json.quote_64bit_integers = false;
+
+            /// Same cancellation contract as ConvertImplGenericToString (this loop has the identical shape: a single
+            /// block would otherwise serialize uninterruptibly after KILL QUERY or max_execution_time). The per-row
+            /// check makes the loop interruptible.
             for (size_t i = 0; i < input_rows_count; ++i)
             {
+                throwIfQueryCancelled(settings.query_status);
                 serialization->serializeTextJSON(*arguments[0].column, i, write_buffer, format_settings);
                 write_helper.finishRow();
             }
@@ -2948,7 +2964,7 @@ FunctionCast::WrapperType FunctionCast::prepareImpl(const DataTypePtr & from_typ
             {
                 ret = [this](ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, const ColumnNullable *, size_t input_rows_count) -> ColumnPtr
                 {
-                    return ConvertImplGenericToString<typename ToDataType::ColumnType>::execute(arguments, result_type, input_rows_count, settings.format_settings);
+                    return ConvertImplGenericToString<typename ToDataType::ColumnType>::execute(arguments, result_type, input_rows_count, settings.format_settings, settings.query_status);
                 };
                 return true;
             }
