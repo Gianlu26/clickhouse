@@ -51,3 +51,16 @@ SELECT * FROM format(CSV, 'x Tuple(Nullable(Int32), Int32)', $$\N,1$$) SETTINGS 
 
 SELECT 'use_default_on_bad_values, outer nullable tuple';
 SELECT * FROM format(CSV, 'x Nullable(Tuple(Nullable(Int32), Int32))', $$\N,1$$) SETTINGS enable_nullable_tuple_type = 1, input_format_csv_use_default_on_bad_values = 1;
+
+-- input_format_csv_use_default_on_bad_values = 1 with a BAD element inside a separate-column
+-- Tuple sitting between other top-level columns: the whole logical Tuple must be defaulted and
+-- parsing must continue to the next top-level column (b), not raise INCORRECT_DATA. Issue #106247.
+SELECT 'use_default_on_bad_values, bad tuple element between columns';
+SELECT * FROM format(CSV, 'a UInt8, t Tuple(Nullable(Int32), Int32), b UInt8', $$1,\N,foo,2$$) SETTINGS input_format_csv_use_default_on_bad_values = 1, input_format_csv_deserialize_separate_columns_into_tuple = 1, input_format_null_as_default = 1;
+
+SELECT 'use_default_on_bad_values, bad second tuple element between columns';
+SELECT * FROM format(CSV, 'a UInt8, t Tuple(Nullable(Int32), Int32), b UInt8', $$1,5,bad,2$$) SETTINGS input_format_csv_use_default_on_bad_values = 1, input_format_csv_deserialize_separate_columns_into_tuple = 1, input_format_null_as_default = 1;
+
+-- A valid separate-column Tuple between other columns still round-trips under use_default_on_bad_values.
+SELECT 'use_default_on_bad_values, valid tuple between columns';
+SELECT * FROM format(CSV, 'a UInt8, t Tuple(Nullable(Int32), Int32), b UInt8', $$1,\N,7,2$$) SETTINGS input_format_csv_use_default_on_bad_values = 1, input_format_csv_deserialize_separate_columns_into_tuple = 1, input_format_null_as_default = 1;

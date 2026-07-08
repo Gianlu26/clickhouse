@@ -24,3 +24,9 @@ use_default_on_bad_values, non-nullable tuple
 (NULL,1)
 use_default_on_bad_values, outer nullable tuple
 (NULL,1)
+use_default_on_bad_values, bad tuple element between columns
+1	(NULL,0)	2
+use_default_on_bad_values, bad second tuple element between columns
+1	(NULL,0)	2
+use_default_on_bad_values, valid tuple between columns
+1	(NULL,7)	2
