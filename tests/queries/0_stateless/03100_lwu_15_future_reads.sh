@@ -18,6 +18,17 @@ if [[ "$storage_policy" == "s3_with_keeper" ]]; then
     failpoint_name="smt_lightweight_update_sleep_after_block_allocation"
 fi
 
+# Disable the process-global ONCE failpoint, reap the background client and drop the
+# replicated table on any exit path, so a wait_for_block_allocated timeout can't leave the
+# failpoint armed or an orphaned zookeeper path behind for a later test.
+function cleanup()
+{
+    $CLICKHOUSE_CLIENT --query "SYSTEM DISABLE FAILPOINT $failpoint_name" 2>/dev/null || true
+    wait || true
+    $CLICKHOUSE_CLIENT --query "DROP TABLE IF EXISTS t_lwu_future_reads SYNC" 2>/dev/null || true
+}
+trap cleanup EXIT
+
 $CLICKHOUSE_CLIENT --query "
     DROP TABLE IF EXISTS t_lwu_future_reads SYNC;
 
@@ -26,7 +37,8 @@ $CLICKHOUSE_CLIENT --query "
     ORDER BY id
     SETTINGS
         enable_block_number_column = 1,
-        enable_block_offset_column = 1;
+        enable_block_offset_column = 1,
+        remove_unused_patch_parts = 0;
 
     INSERT INTO t_lwu_future_reads SELECT number, number FROM numbers(1000);
     SYSTEM ENABLE FAILPOINT $failpoint_name;
