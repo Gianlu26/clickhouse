@@ -1,6 +1,9 @@
 #include <Interpreters/TreeRewriter.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTAssignment.h>
+#include <Parsers/ASTFunction.h>
+#include <Parsers/ASTIdentifier.h>
+#include <Compression/CompressionFactory.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
 #include <Storages/MergeTree/MutateTask.h>
 
@@ -33,6 +36,7 @@
 #include <Processors/Transforms/TTLTransform.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskFull.h>
 #include <Storages/MergeTree/MergeProjectionPartsTask.h>
+#include <Storages/MergeTree/MergeTreeColumnRecompression.h>
 #include <Storages/MergeTree/MergeTreeDataMergerMutator.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
@@ -150,6 +154,37 @@ static bool haveMutationsOfDynamicColumns(const MergeTreeData::DataPartPtr & dat
     return false;
 }
 
+/// Whether a column's explicit codec descriptor resolves the table's default codec, i.e. references
+/// `Default` -- either directly (`CODEC(Default)`) or inside a pipeline (`CODEC(Delta, Default)`).
+/// `CompressionCodecFactory::get` substitutes `Default` with the codec passed as `current_default`,
+/// so such a codec's effective compression changes with the table's `default_compression_codec`
+/// setting. The wide-part fast path resolves it against the part's *stored* default codec, so it
+/// cannot honor a change of that setting -- those columns must go through the whole-part rewrite.
+static bool codecDependsOnDefault(const ASTPtr & codec_ast)
+{
+    const auto * func = codec_ast->as<ASTFunction>();
+    if (!func || !func->arguments)
+        return false;
+
+    for (const auto & child : func->arguments->children)
+    {
+        /// `Default` is parsed as a bare identifier (it takes no arguments), but accept the function
+        /// form defensively as well.
+        if (const auto * identifier = child->as<ASTIdentifier>())
+        {
+            if (identifier->name() == DEFAULT_CODEC_NAME)
+                return true;
+        }
+        else if (const auto * child_func = child->as<ASTFunction>())
+        {
+            if (child_func->name == DEFAULT_CODEC_NAME)
+                return true;
+        }
+    }
+
+    return false;
+}
+
 static UInt64 getExistingRowsCount(const Block & block)
 {
     auto column = block.getByName(RowExistsColumn::name).column;
@@ -202,13 +237,37 @@ static void splitAndModifyMutationCommands(
     const MutationCommands & commands,
     MutationCommands & for_interpreter,
     MutationCommands & for_file_renames,
+    NameSet & for_recompression,
     bool suitable_for_ttl_optimization,
     LoggerPtr log)
 {
     auto part_columns = part->getColumnsDescription();
     const auto & table_columns = metadata_snapshot->getColumns();
 
-    if (haveMutationsOfDynamicColumns(part, commands) || !isWidePart(part) || !isFullPartStorage(part->getDataPartStorage()))
+    /// The wide-part fast path resolves a column's codec against the part's stored default codec
+    /// (`source_part->default_codec`), which is not updated when the table's `default_compression_codec`
+    /// setting changes -- so it cannot honor such a change and would silently do nothing. This affects
+    /// a column that inherits the table default (no explicit `CODEC`) as well as one whose explicit
+    /// codec references `Default` (`CODEC(Default)`, `CODEC(Delta, Default)`), because `Default`
+    /// resolves through the same stored part default. Route those columns through the whole-part
+    /// rewrite, which re-serializes every column with the *current* effective codec
+    /// (`getCompressionCodecForPart`) and rewrites `default_compression_codec.txt`.
+    bool recompress_needs_full_rewrite = false;
+    for (const auto & command : commands)
+    {
+        if (command.type == MutationCommand::Type::RECOMPRESS_COLUMN && part_columns.has(command.column_name))
+        {
+            const auto * column_desc = table_columns.tryGet(command.column_name);
+            if (!column_desc || !column_desc->codec || codecDependsOnDefault(column_desc->codec))
+            {
+                recompress_needs_full_rewrite = true;
+                break;
+            }
+        }
+    }
+
+    if (haveMutationsOfDynamicColumns(part, commands) || !isWidePart(part) || !isFullPartStorage(part->getDataPartStorage())
+        || recompress_needs_full_rewrite)
     {
         NameSet mutated_columns;
         NameSet dropped_columns;
@@ -319,6 +378,13 @@ static void splitAndModifyMutationCommands(
                      || command.type == MutationCommand::Type::DROP_STATISTICS)
             {
                 for_file_renames.push_back(command);
+            }
+            else if (command.type == MutationCommand::Type::RECOMPRESS_COLUMN)
+            {
+                /// Compact (and packed / dynamic) parts store all columns together, so a single
+                /// column cannot be recompressed without deserializing. The column is left out of
+                /// `mutated_columns`, so it is picked up by the READ_COLUMN back-fill below and
+                /// re-serialized (with its current codec) as part of the whole-part rewrite.
             }
             else if (bool share_nested = (*part->storage.getSettings())[MergeTreeSetting::share_nested_offsets],
                           has_column = part_columns.has(command.column_name),
@@ -561,6 +627,17 @@ static void splitAndModifyMutationCommands(
                     for_interpreter.push_back(command);
                     for_file_renames.push_back(command);
                 }
+            }
+            else if (command.type == MutationCommand::Type::RECOMPRESS_COLUMN)
+            {
+                /// Recompress the column's data streams in place (no deserialization). Only columns
+                /// physically present in this part are recompressed. Dynamic-subcolumn types, columns
+                /// that inherit the table default codec, and columns whose codec references `Default`
+                /// are already routed to the whole-part rewrite branch above (haveMutationsOfDynamicColumns
+                /// / recompress_needs_full_rewrite), so here the column's codec never depends on the
+                /// source part's stored default codec.
+                if (part_columns.has(command.column_name))
+                    for_recompression.insert(command.column_name);
             }
             /// If we don't have this column in source part, we don't need to materialize it.
             else if (part_columns.has(command.column_name))
@@ -1495,6 +1572,11 @@ struct MutationContext
     MutationCommands commands_for_part;
     MutationCommands for_interpreter;
     MutationCommands for_file_renames;
+
+    /// Columns whose data streams must be re-compressed in place (RECOMPRESS COLUMN) without
+    /// deserializing the values. Populated only for wide, full-storage parts; other cases fall
+    /// back to a normal re-serializing rewrite.
+    NamesAndTypesList columns_to_recompress;
 
     NamesAndTypesList storage_columns;
     NameSet materialized_indices;
@@ -2525,6 +2607,46 @@ private:
 
         ctx->new_data_part->checksums = ctx->source_part->checksums;
 
+        /// Re-compress the data streams of RECOMPRESS COLUMN columns with their current codec,
+        /// without deserializing the values. This must happen after the source checksums are copied
+        /// above (so the recompressed files' checksums replace the stale ones) and after the
+        /// hardlink loop (their files were excluded via files_to_skip and are written fresh here).
+        /// `recompressed_streams` is shared across the columns so that a stream shared by several of
+        /// them (the offsets stream of `Nested` siblings under `share_nested_offsets`) is rewritten
+        /// exactly once, by the first column that reaches it.
+        NameSet recompressed_streams;
+
+        /// Pre-seed the shared-stream set with the on-disk streams that this mutation's own column
+        /// output stream will write for the updated columns. A stream shared between a recompressed
+        /// column and an updated sibling -- the offsets stream of `Nested` siblings under
+        /// `share_nested_offsets`, where `n.a`/`n.b` share `n.size0` -- must be written only by that
+        /// output stream. Otherwise `recompressColumnStreams` would rewrite it here and the later
+        /// output stream would overwrite the same file, so the shared stream would end up under the
+        /// updated sibling's codec and RECOMPRESS COLUMN of the other sibling would not actually
+        /// recompress all of its stored streams. Seeding makes recompression skip such streams and
+        /// leave them to the output stream, matching a fresh write of the part (which also writes a
+        /// shared offsets stream exactly once). Streams are resolved against the source part so their
+        /// names match the ones `recompressColumnStreams` resolves the same way.
+        for (const auto & source_column : ctx->source_part->getColumns())
+            if (ctx->updated_header.has(source_column.name))
+                for (const auto & stream_name : getColumnDataStreamNames(*ctx->source_part, source_column))
+                    recompressed_streams.insert(stream_name);
+
+        for (const auto & column : ctx->columns_to_recompress)
+        {
+            recompressColumnStreams(
+                *ctx->source_part,
+                *ctx->new_data_part,
+                column,
+                ctx->metadata_snapshot,
+                ctx->source_part->default_codec,
+                *ctx->data->getSettings(),
+                ctx->context->getReadSettings(),
+                ctx->context->getWriteSettings(),
+                recompressed_streams,
+                ctx->new_data_part->checksums);
+        }
+
         /// When the archive will not be hardlinked from source (packed_skip_index_archive_dirty),
         /// the inherited skp_idx.packed entry must not survive untouched into the new part's
         /// checksums: it points at a file that may not exist in the new part. Drop it up front;
@@ -3366,6 +3488,7 @@ bool MutateTask::prepare()
     context_for_reading->setSetting("read_from_distributed_cache_if_exists_otherwise_bypass_cache", 1);
 
     bool suitable_for_ttl_optimization = ctx->metadata_snapshot->hasOnlyRowsTTL() && (*ctx->data->getSettings())[MergeTreeSetting::ttl_only_drop_parts];
+    NameSet columns_to_recompress;
     MutationHelpers::splitAndModifyMutationCommands(
         ctx->source_part,
         ctx->metadata_snapshot,
@@ -3373,6 +3496,7 @@ bool MutateTask::prepare()
         ctx->commands_for_part,
         ctx->for_interpreter,
         ctx->for_file_renames,
+        columns_to_recompress,
         suitable_for_ttl_optimization,
         ctx->log);
 
@@ -3546,6 +3670,32 @@ bool MutateTask::prepare()
             projections_to_skip,
             updated_columns_in_patches,
             ctx->packed_skip_index_archive_dirty);
+
+        /// Columns that are only recompressed (RECOMPRESS COLUMN) must not be hardlinked from the
+        /// source part, otherwise `recompressColumnStreams` would overwrite the shared inode. Add
+        /// their data streams to `files_to_skip` and record the columns for the task to recompress.
+        /// Columns that are also rewritten by the interpreter are excluded (the rewrite already
+        /// applies the current codec).
+        ///
+        /// Iterate in the part's stored-column order rather than over `columns_to_recompress`, whose
+        /// iteration order (it is a `NameSet`) is unspecified. This makes the arbitration of a stream
+        /// shared by several of the recompressed columns deterministic: with `share_nested_offsets`
+        /// the `Nested` siblings `n.a`/`n.b` share one `n.size0` offsets stream, and it is rewritten
+        /// exactly once by the first column that reaches it (see `recompressed_streams`). Processing
+        /// the columns in stored order makes the first sibling in that order own the shared stream,
+        /// matching how a fresh write of the part assigns it, instead of an arbitrary hash-set order.
+        for (const auto & column : ctx->new_data_part->getColumns())
+        {
+            if (!columns_to_recompress.contains(column.name))
+                continue;
+
+            if (ctx->updated_header.has(column.name))
+                continue;
+
+            ctx->columns_to_recompress.push_back(column);
+            for (const auto & file : getColumnDataStreamFileNames(*ctx->source_part, column))
+                ctx->files_to_skip.insert(file);
+        }
 
         ctx->files_to_rename = MutationHelpers::collectFilesForRenames(
             ctx->metadata_snapshot,
