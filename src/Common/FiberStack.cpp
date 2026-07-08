@@ -63,9 +63,19 @@ boost::context::stack_context FiberStack::allocate() const
         /// page at teardown can fail with ENOMEM once vm.max_map_count is reached. munmap() of
         /// the whole region at deallocate() never grows the VMA count, so teardown is inherently
         /// no-throw and cannot leave a stale PROT_NONE hole behind.
+        /// aligned_alloc()/free() is charged to the memory tracker automatically via the jemalloc
+        /// interceptors in malloc.cpp; the raw mmap()/munmap() here bypasses them, so account for
+        /// the mapping explicitly to keep one guarded fiber stack per fiber visible in
+        /// MemoryTracking and memory sampling.
+        auto trace = CurrentMemoryTracker::allocNoThrow(num_bytes);
+
         data = ::mmap(nullptr, num_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (data == MAP_FAILED)
+        {
+            [[maybe_unused]] auto rollback = CurrentMemoryTracker::free(num_bytes);
             throw DB::ErrnoException(DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot mmap FiberStack");
+        }
+        trace.onAlloc(data, num_bytes);
 
         /// TODO: make reports on illegal guard page access more clear.
         /// Currently we will see segfault and almost random stacktrace.
@@ -76,6 +86,8 @@ boost::context::stack_context FiberStack::allocate() const
         catch (...)
         {
             ::munmap(data, num_bytes);
+            auto free_trace = CurrentMemoryTracker::free(num_bytes);
+            free_trace.onFree(data, num_bytes);
             throw;
         }
     }
@@ -109,6 +121,9 @@ void FiberStack::deallocate(boost::context::stack_context & sctx) const
         /// fiber-teardown path; unlike mprotect(), munmap() of the whole mapping does not grow
         /// the VMA count and so cannot fail with ENOMEM under vm.max_map_count pressure.
         ::munmap(data, sctx.size);
+        /// Balance the explicit allocNoThrow() in allocate() (raw munmap bypasses the tracker).
+        auto trace = CurrentMemoryTracker::free(sctx.size);
+        trace.onFree(data, sctx.size);
         return;
     }
 

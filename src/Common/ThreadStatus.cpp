@@ -73,12 +73,20 @@ struct ThreadStack
             /// guard splits the arena's VMA, and restoring the page at ~ThreadStack() can fail
             /// with ENOMEM once vm.max_map_count is reached; a destructor must not throw.
             /// munmap() of the whole region does not grow the VMA count, so teardown cannot fail.
+            /// aligned_alloc()/free() is charged to the memory tracker automatically via the
+            /// jemalloc interceptors in malloc.cpp; the raw mmap()/munmap() here bypasses them, so
+            /// account for the mapping explicitly to keep one alt-signal stack per thread visible
+            /// in MemoryTracking and memory sampling.
+            auto trace = CurrentMemoryTracker::allocNoThrow(getSize());
+
             data = ::mmap(nullptr, getSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (data == MAP_FAILED)
             {
                 data = nullptr;
+                [[maybe_unused]] auto rollback = CurrentMemoryTracker::free(getSize());
                 throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot mmap ThreadStack");
             }
+            trace.onAlloc(data, getSize());
 
             try
             {
@@ -88,6 +96,8 @@ struct ThreadStack
             catch (...)
             {
                 ::munmap(data, getSize());
+                auto free_trace = CurrentMemoryTracker::free(getSize());
+                free_trace.onFree(data, getSize());
                 throw;
             }
         }
@@ -106,6 +116,9 @@ struct ThreadStack
             /// munmap() lifts the guard and frees it at once. munmap() of the whole mapping does
             /// not grow the VMA count, so it cannot fail with ENOMEM the way mprotect() could.
             ::munmap(data, getSize());
+            /// Balance the explicit allocNoThrow() in the ctor (raw munmap bypasses the tracker).
+            auto trace = CurrentMemoryTracker::free(getSize());
+            trace.onFree(data, getSize());
             return;
         }
 
