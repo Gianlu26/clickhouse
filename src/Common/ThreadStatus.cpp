@@ -112,6 +112,23 @@ struct ThreadStack
     {
         if constexpr (guardPagesEnabled())
         {
+            /// This region is registered as the thread's alternative signal stack (sigaltstack)
+            /// in ThreadStatus(). Disable it before unmapping, otherwise SIGSEGV stays SA_ONSTACK
+            /// with ss_sp pointing at freed, unmapped memory: a late fault during thread teardown
+            /// would then recurse into an invalid alt stack and lose the crash report or fault
+            /// again while handling the first fault. If SS_DISABLE fails, keep the mapping (leak
+            /// and log) rather than leave an armed alt stack pointing at unmapped memory.
+            stack_t disable_altstack{};
+            disable_altstack.ss_flags = SS_DISABLE;
+            if (0 != sigaltstack(&disable_altstack, nullptr))
+            {
+                LOG_ERROR(
+                    getLogger("ThreadStatus"),
+                    "Cannot disable alternative signal stack before unmapping it, leaking the mapping: {}",
+                    errnoToString());
+                return;
+            }
+
             /// The guarded stack (including its guard page) was mmap()'d as one region; a single
             /// munmap() lifts the guard and frees it at once. munmap() of the whole mapping does
             /// not grow the VMA count, so it cannot fail with ENOMEM the way mprotect() could.
