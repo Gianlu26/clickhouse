@@ -7897,22 +7897,43 @@ async function reconcileStartup() {
     /// keep the saved query and skip the URL-driven parameter reconciliation below.
     let preserve_local_query = false;
 
+    /// Reconstruct the saved workspace from IndexedDB, ordered by the persisted order,
+    /// and restore the id/title counters.
+    let savedTabs = [];
     if (loaded && loaded.records.length) {
-        /// Order saved tabs by the persisted order, then restore the id/title counters.
         const order = (loaded.meta && loaded.meta.tabOrder) || [];
         const byId = new Map(loaded.records.map(r => [r.id, r]));
         const ordered = [];
         for (const id of order) if (byId.has(id)) { ordered.push(byId.get(id)); byId.delete(id); }
         for (const r of byId.values()) ordered.push(r);
-        const savedTabs = ordered.map(r => ({
-            id: r.id, title: r.title, query: r.query || '',
-            params: r.params || {}, result: r.result || null, lastSavedQuery: r.lastSavedQuery,
-        }));
+        /// Do not restore blank scratch tabs left over from a previous session: on reload they
+        /// would reappear as empty tabs the user never asked to keep. A tab counts as blank only
+        /// when its query is empty AND it carries no genuine run result: a tab whose editor was
+        /// cleared after a run still holds a `result.ran` snapshot, which `renderTabBar` treats as
+        /// meaningful persisted state, so it must be preserved (dropping it would silently erase a
+        /// run-backed tab from `IndexedDB`). Dropping the truly-blank tabs here lets the workspace
+        /// fall back to a single fresh tab when every saved tab was blank (as on a first-ever
+        /// visit), and the trailing `persist` prunes them from storage.
+        savedTabs = ordered
+            .filter(r => (r.query || '').trim() !== '' || (r.result && r.result.ran))
+            .map(r => ({
+                id: r.id, title: r.title, query: r.query || '',
+                params: r.params || {}, result: r.result || null, lastSavedQuery: r.lastSavedQuery,
+            }));
         if (loaded.meta) {
             tabSeq = Math.max(tabSeq, loaded.meta.tabSeq || 0);
             tabTitleSeq = Math.max(tabTitleSeq, loaded.meta.tabTitleSeq || 0);
         }
+    }
 
+    /// Whether IndexedDB actually returned a persisted workspace (before the blank-tab pruning
+    /// above). This distinguishes a first-ever visit (no records at all) from an all-blank
+    /// workspace whose every saved tab was pruned as blank: in the former a `?tab=Name` URL is an
+    /// authoritative shared link, in the latter a bare `?tab=` is only a stale echo of a dropped
+    /// tab and must not resurrect it.
+    const had_saved_records = !!(loaded && loaded.records.length);
+
+    if (savedTabs.length) {
         if (bootstrap_dirty) {
             /// The user interacted with the bootstrap workspace while IndexedDB was still
             /// loading, so the live tabs are NEWER than the saved ones. Do not overwrite them.
@@ -8011,17 +8032,30 @@ async function reconcileStartup() {
             } else if (has_url_query && !url_tab_name && (match = savedTabs.find(t => t.query === url_query))) {
                 /// Unnamed URL with a query: a tab already holds this exact query, switch to it.
                 activeTabId = match.id;
-            } else {
-                /// Not found: open a new tab carrying the name (if any) and query.
+            } else if (has_url_query || !url_tab_name) {
+                /// Not found, but the URL is authoritative: it carries a query (a fresh/shared
+                /// link) or is unnamed. Open a new tab carrying the name (if any) and query.
                 const t = makeTab(url_tab_name || undefined, url_query);
                 tabs.push(t);
                 activeTabId = t.id;
+            } else {
+                /// Bare `?tab=Name` (no query) naming a tab that is not among the saved tabs.
+                /// This is normally a plain reload whose active tab was a blank scratch tab we
+                /// just dropped: the URL only echoes that tab's title and carries no query, so it
+                /// is NOT authoritative. Recreating it would resurrect the blank tab (and the
+                /// trailing `scheduleSave` would write it back to `IndexedDB`), defeating the very
+                /// pruning above. Instead fall back to the persisted active tab if it survived,
+                /// otherwise the first saved tab (mirrors the plain-load branch).
+                activeTabId = (loaded.meta && savedTabs.some(t => t.id === loaded.meta.activeTabId))
+                    ? loaded.meta.activeTabId : savedTabs[0].id;
             }
         }
         await activateTab(activeTabId);
         activated = true;
-    } else if (url_tab_name) {
-        /// No saved tabs but the URL named a tab: adopt the name for the bootstrap tab.
+    } else if (url_tab_name && (has_url_query || !had_saved_records)) {
+        /// No saved tabs survived, and the URL is authoritative: it carries a query (a
+        /// fresh/shared link) or the browser had no persisted workspace at all (a first-ever
+        /// visit, or a shared bare `?tab=Name` link). Adopt the name for the bootstrap tab.
         const t = getActiveTab();
         if (t) {
             t.title = url_tab_name;
@@ -8036,6 +8070,21 @@ async function reconcileStartup() {
         }
         renderTabBar();
     } else {
+        /// Either a plain first-ever visit (no `?tab=` at all), or a plain reload whose every
+        /// saved tab was blank and got pruned above. In the latter case the URL still carries a
+        /// bare `?tab=<dropped title>`, but it is only a stale echo of a tab we just dropped and is
+        /// NOT authoritative: adopting it (the branch above) would rename the fresh bootstrap tab
+        /// back to the dropped blank title, and the trailing `scheduleSave` would persist it again,
+        /// resurrecting the very blank tab the pruning removed. Keep the default fresh bootstrap
+        /// tab, and strip the stale `?tab=` from the URL so it matches a first-ever visit (an
+        /// all-blank workspace falls back to a single fresh tab). The tab bar stays hidden for the
+        /// lone result-less tab, so `syncHistory` is deliberately not called here (it would re-add
+        /// a `?tab=` for the default title); a targeted `replaceState` drops only the `tab` key.
+        if (url_tab_name) {
+            const cleaned_url = new URL(location.href);
+            cleaned_url.searchParams.delete('tab');
+            history.replaceState(history.state, document.title, cleaned_url.href);
+        }
         renderTabBar();
     }
 
