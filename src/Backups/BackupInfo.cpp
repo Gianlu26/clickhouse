@@ -1,11 +1,17 @@
+#include <Backups/BackupEnginesFileAndDiskUtils.h>
 #include <Backups/BackupInfo.h>
+
+#include "config.h"
 
 #include <Access/ContextAccess.h>
 #include <Common/NamedCollections/NamedCollections.h>
-#include <Common/NamedCollections/NamedCollectionsFactory.h>
-#include <Core/Settings.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/evaluateConstantExpression.h>
+#include <IO/Archives/hasRegisteredArchiveFileExtension.h>
+#if USE_AWS_S3
+#include <IO/S3/URI.h>
+#include <Storages/ObjectStorage/S3/Configuration.h>
+#endif
 #include <Parsers/ASTExpressionList.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
@@ -13,23 +19,24 @@
 #include <Parsers/ExpressionElementParsers.h>
 #include <Parsers/parseQuery.h>
 #include <Storages/NamedCollectionsHelpers.h>
+#if USE_AZURE_BLOB_STORAGE
+#include <Storages/ObjectStorage/Azure/Configuration.h>
+#endif
 
 #include <Poco/URI.h>
-
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <optional>
+#include <unordered_map>
 
 
 namespace DB
 {
-namespace Setting
-{
-    extern const SettingsBool allow_named_collection_override_by_default;
-}
-
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
 }
 
 String BackupInfo::toString() const
@@ -49,6 +56,8 @@ BackupInfo BackupInfo::fromString(const String & str)
 
 namespace
 {
+    namespace fs = std::filesystem;
+
     /// Check if an AST node is a key-value assignment (e.g., url='...' parsed as equals(url, '...'))
     bool isKeyValueArg(const ASTPtr & ast)
     {
@@ -157,6 +166,395 @@ namespace
         uri.setQueryParameters(kept_params);
         return uri.toString();
     }
+
+    String toLower(String s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
+    String trimWhitespace(const String & s)
+    {
+        size_t begin = 0;
+        while (begin < s.size() && std::isspace(static_cast<unsigned char>(s[begin])))
+            ++begin;
+
+        size_t end = s.size();
+        while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1])))
+            --end;
+
+        return s.substr(begin, end - begin);
+    }
+
+    String stripTrailingSlashes(String s)
+    {
+        bool had_trailing_slash = !s.empty() && s.back() == '/';
+
+        while (s.size() > 1 && s.back() == '/')
+            s.pop_back();
+
+        if (had_trailing_slash && s != "/" && hasRegisteredArchiveFileExtension(s))
+            s += '/';
+
+        return s;
+    }
+
+    String stripURLQuery(String s)
+    {
+        size_t query_pos = s.find_first_of("?#");
+        if (query_pos != String::npos)
+            s.resize(query_pos);
+        return s;
+    }
+
+    String stripURLUserInfo(String s)
+    {
+        size_t scheme_pos = s.find("://");
+        if (scheme_pos == String::npos)
+            return s;
+
+        size_t authority_start = scheme_pos + 3;
+        size_t authority_end = s.find_first_of("/?#", authority_start);
+        if (authority_end == String::npos)
+            authority_end = s.size();
+
+        size_t userinfo_end = s.find('@', authority_start);
+        if (userinfo_end != String::npos && userinfo_end < authority_end)
+            s.erase(authority_start, userinfo_end - authority_start + 1);
+        return s;
+    }
+
+    String getStringArgForNormalizedIdentity(const Field & arg, const String & backup_engine_name, size_t index)
+    {
+        if (arg.getType() != Field::Types::Which::String)
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS,
+                "Backup engine '{}' argument {} must be a string for normalized backup identity, got {}",
+                backup_engine_name,
+                index + 1,
+                arg.getTypeName());
+        return arg.safeGet<String>();
+    }
+
+    String normalizeS3URL(String s)
+    {
+#if USE_AWS_S3
+        S3::URI uri(stripURLUserInfo(s), /* allow_archive_path_syntax = */ false);
+        return "endpoint=" + uri.endpoint
+            + ";bucket=" + uri.bucket
+            + ";key=" + stripTrailingSlashes(uri.key)
+            + ";version_id=" + uri.version_id;
+#else
+        /// Without AWS support the `S3` backup engine cannot be used. Strip the
+        /// whole query because exact presigned-parameter parsing is unavailable.
+        return stripTrailingSlashes(stripURLUserInfo(stripURLQuery(s)));
+#endif
+    }
+
+    String normalizeS3Path(String s)
+    {
+#if USE_AWS_S3
+        S3::URI uri("s3://bucket/" + s, /* allow_archive_path_syntax = */ false);
+        String result = stripTrailingSlashes(uri.key);
+        if (!uri.version_id.empty())
+        {
+            result += "?versionId=";
+            result += uri.version_id;
+        }
+        return result;
+#else
+        return stripTrailingSlashes(stripURLQuery(s));
+#endif
+    }
+
+    String normalizeAzureConnection(String s)
+    {
+        if (s.find(';') == String::npos)
+            return stripTrailingSlashes(stripURLQuery(s));
+
+        std::unordered_map<String, String> parts;
+        Strings redacted_parts;
+        size_t start = 0;
+        while (start <= s.size())
+        {
+            size_t end = s.find(';', start);
+            String part = s.substr(start, end == String::npos ? String::npos : end - start);
+            if (!part.empty())
+            {
+                size_t separator = part.find('=');
+                String key = toLower(trimWhitespace(separator == String::npos ? part : part.substr(0, separator)));
+                String value;
+                if (separator != String::npos)
+                {
+                    value = trimWhitespace(part.substr(separator + 1));
+                    parts[key] = value;
+                }
+
+                if (key != "accountkey" && key != "sharedaccesssignature" && key != "sig")
+                    redacted_parts.push_back(separator == String::npos ? key : key + "=" + value);
+            }
+
+            if (end == String::npos)
+                break;
+            start = end + 1;
+        }
+
+        auto blob_endpoint = parts.find("blobendpoint");
+        if (blob_endpoint != parts.end())
+            return stripTrailingSlashes(stripURLQuery(blob_endpoint->second));
+
+        auto protocol = parts.find("defaultendpointsprotocol");
+        auto account_name = parts.find("accountname");
+        auto endpoint_suffix = parts.find("endpointsuffix");
+        if (account_name != parts.end() && endpoint_suffix != parts.end())
+        {
+            String result = protocol == parts.end() ? "https" : protocol->second;
+            result += "://";
+            result += account_name->second;
+            result += ".blob.";
+            result += endpoint_suffix->second;
+            return stripTrailingSlashes(result);
+        }
+
+        std::sort(redacted_parts.begin(), redacted_parts.end());
+
+        String result;
+        for (const auto & part : redacted_parts)
+        {
+            if (!result.empty())
+                result += ';';
+            result += part;
+        }
+        return result;
+    }
+
+    bool isCredentialArgForNormalizedIdentity(const String & backup_engine_name, bool has_named_collection, size_t index)
+    {
+        if (backup_engine_name == "S3")
+            return index == 1 || index == 2;
+        if (backup_engine_name == "AzureBlobStorage")
+            return has_named_collection ? (index == 1 || index == 2) : (index == 3 || index == 4);
+        return false;
+    }
+
+    bool isCredentialKeyForNormalizedIdentity(const String & backup_engine_name, const String & key)
+    {
+        if (backup_engine_name == "S3")
+            return key == "access_key_id"
+                || key == "secret_access_key"
+                || key == "session_token"
+                || key == "use_environment_credentials"
+                || key == "no_sign_request"
+                || key == "expiration_window_seconds"
+                || key == "role_arn"
+                || key == "role_session_name"
+                || key == "http_client"
+                || key == "service_account"
+                || key == "metadata_service"
+                || key == "external_id"
+                || key == "request_token_path";
+
+        if (backup_engine_name == "AzureBlobStorage")
+            return key == "account_name"
+                || key == "account_key"
+                || key == "client_id"
+                || key == "tenant_id"
+                || key == "shared_access_signature";
+
+        return false;
+    }
+
+    String normalizeArgForIdentity(const String & backup_engine_name, bool has_named_collection, size_t index, String arg)
+    {
+        if (backup_engine_name == "S3" && has_named_collection && index == 0)
+            return normalizeS3Path(arg);
+        if (backup_engine_name == "S3" && !has_named_collection && index == 0)
+            return normalizeS3URL(arg);
+        if (backup_engine_name == "AzureBlobStorage" && !has_named_collection && index == 0)
+            return normalizeAzureConnection(arg);
+        if (backup_engine_name == "Disk" && index == 1)
+            return stripTrailingSlashes(fs::path(arg).lexically_normal().string());
+        if (backup_engine_name == "File" && index == 0)
+            return stripTrailingSlashes(fs::path(arg).lexically_normal().string());
+        return stripTrailingSlashes(arg);
+    }
+
+    String normalizeKeyValueArgForIdentity(const String & backup_engine_name, const String & key, const String & value)
+    {
+        if (backup_engine_name == "S3" && key == "url")
+            return normalizeS3URL(value);
+        if (backup_engine_name == "S3" && key == "filename")
+            return normalizeS3Path(value);
+        if (backup_engine_name == "AzureBlobStorage" && (key == "connection_string" || key == "storage_account_url"))
+            return normalizeAzureConnection(value);
+        return stripTrailingSlashes(value);
+    }
+
+    void appendNormalizedIdentityComponent(String & result, bool & first, const String & component)
+    {
+        if (!first)
+            result += ',';
+        first = false;
+        result += std::to_string(component.size());
+        result += ':';
+        result += component;
+    }
+
+    String appendPath(String base, const String & path)
+    {
+        return (fs::path(base) / path).string();
+    }
+
+    void validateStringArgsForNormalizedIdentity(const BackupInfo & info)
+    {
+        for (size_t i = 0; i != info.args.size(); ++i)
+            (void)getStringArgForNormalizedIdentity(info.args[i], info.backup_engine_name, i);
+    }
+
+    void validateBackupInfoShapeForNormalizedIdentity(const BackupInfo & info, [[maybe_unused]] const ContextPtr & context)
+    {
+        const bool has_named_collection = !info.id_arg.empty();
+
+        if (info.backup_engine_name == "S3")
+        {
+            if (has_named_collection)
+            {
+                if (info.args.size() > 1)
+                    throw Exception(
+                        ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+                        "Backup S3 requires 1 or 2 arguments: named_collection, [filename]");
+            }
+            else
+            {
+                if (info.args.size() != 1 && info.args.size() != 3)
+                    throw Exception(
+                        ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+                        "Backup S3 requires 1 or 3 arguments: url, [access_key_id, secret_access_key]");
+
+#if USE_AWS_S3
+                if (info.function_arg)
+                {
+                    if (!context)
+                        throw Exception(
+                            ErrorCodes::BAD_ARGUMENTS,
+                            "Context is required to validate `S3` extra credentials for normalized backup identity");
+
+                    S3::S3AuthSettings auth_settings;
+                    if (!StorageS3Configuration::collectCredentials(info.function_arg->clone(), auth_settings, context))
+                        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid argument: {}", info.function_arg->formatForErrorMessage());
+                }
+#endif
+            }
+
+            validateStringArgsForNormalizedIdentity(info);
+            return;
+        }
+
+        if (info.backup_engine_name == "AzureBlobStorage")
+        {
+            if (has_named_collection)
+            {
+                if (info.args.size() > 1)
+                    throw Exception(
+                        ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+                        "Backup AzureBlobStorage requires 1 or 2 arguments: named_collection, [filename]");
+            }
+            else if (info.args.size() != 3 && info.args.size() != 5)
+            {
+                throw Exception(
+                    ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
+                    "Backup AzureBlobStorage requires 3 or 5 arguments: connection string/url, container, path, "
+                    "[account name], [account key]");
+            }
+
+            validateStringArgsForNormalizedIdentity(info);
+            return;
+        }
+
+        if (info.backup_engine_name == "File")
+        {
+            if (has_named_collection)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Backup engine 'File' requires its first argument to be a string");
+            if (info.args.size() != 1)
+                throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH, "Backup engine 'File' requires 1 argument (path)");
+
+            validateStringArgsForNormalizedIdentity(info);
+            return;
+        }
+
+        if (info.backup_engine_name == "Disk")
+        {
+            if (has_named_collection)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Backup engine 'Disk' requires its first argument to be a string");
+            if (info.args.size() != 2)
+                throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH, "Backup engine 'Disk' requires 2 arguments (disk_name, path)");
+
+            validateStringArgsForNormalizedIdentity(info);
+        }
+    }
+
+    String toNormalizedStringImpl(const BackupInfo & info)
+    {
+        String result = info.backup_engine_name + "(";
+        bool first = true;
+        const bool has_named_collection = !info.id_arg.empty();
+
+        if (has_named_collection)
+            appendNormalizedIdentityComponent(result, first, info.id_arg);
+
+        for (size_t i = 0; i < info.args.size(); ++i)
+        {
+            if (isCredentialArgForNormalizedIdentity(info.backup_engine_name, has_named_collection, i))
+                continue;
+
+            appendNormalizedIdentityComponent(
+                result,
+                first,
+                normalizeArgForIdentity(
+                    info.backup_engine_name,
+                    has_named_collection,
+                    i,
+                    getStringArgForNormalizedIdentity(info.args[i], info.backup_engine_name, i)));
+        }
+
+        /// Direct backup engines ignore key-value arguments. Include overrides only
+        /// with named collections, where they can change the effective destination.
+        if (has_named_collection && !info.kv_args.empty())
+        {
+            Strings kv_strings;
+            kv_strings.reserve(info.kv_args.size());
+            for (const auto & kv : info.kv_args)
+            {
+                auto key = getKeyValueArgName(kv);
+                if (!key)
+                    throw Exception(
+                        ErrorCodes::BAD_ARGUMENTS,
+                        "Backup engine '{}' key-value argument {} must have a string key for normalized backup identity",
+                        info.backup_engine_name,
+                        kv->formatForErrorMessage());
+
+                if (isCredentialKeyForNormalizedIdentity(info.backup_engine_name, *key))
+                    continue;
+
+                auto value = getKeyValueArgStringValue(kv);
+                if (!value)
+                    throw Exception(
+                        ErrorCodes::BAD_ARGUMENTS,
+                        "Backup engine '{}' key-value argument {} must have a string value for normalized backup identity",
+                        info.backup_engine_name,
+                        kv->formatForErrorMessage());
+
+                kv_strings.push_back(*key + "=" + normalizeKeyValueArgForIdentity(info.backup_engine_name, *key, *value));
+            }
+
+            std::sort(kv_strings.begin(), kv_strings.end());
+            for (const auto & kv_str : kv_strings)
+                appendNormalizedIdentityComponent(result, first, kv_str);
+        }
+
+        result += ')';
+        return result;
+    }
 }
 
 ASTPtr BackupInfo::toAST() const
@@ -247,6 +645,115 @@ BackupInfo BackupInfo::fromAST(const IAST & ast)
 String BackupInfo::toStringForLogging() const
 {
     return toAST()->formatForLogging();
+}
+
+String BackupInfo::toNormalizedString() const
+{
+    validateBackupInfoShapeForNormalizedIdentity(*this, nullptr);
+    return toNormalizedStringImpl(*this);
+}
+
+String BackupInfo::toNormalizedString(ContextPtr context) const
+{
+    auto normalize_with_context = [&](BackupInfo info)
+    {
+        validateBackupInfoShapeForNormalizedIdentity(info, context);
+
+        if (!context)
+            return toNormalizedStringImpl(info);
+
+        if (info.backup_engine_name == "Disk" && info.args.size() == 2)
+        {
+            const String disk_name = getStringArgForNormalizedIdentity(info.args[0], info.backup_engine_name, 0);
+            checkBackupDiskName(disk_name, context->getConfigRef());
+            auto disk = context->getDisk(disk_name);
+            fs::path path = getStringArgForNormalizedIdentity(info.args[1], info.backup_engine_name, 1);
+            checkBackupDiskPath(disk_name, disk, path);
+            info.args[1] = path.string();
+            return toNormalizedStringImpl(info);
+        }
+
+        if (info.backup_engine_name == "File" && info.args.size() == 1)
+        {
+            fs::path path = getStringArgForNormalizedIdentity(info.args[0], info.backup_engine_name, 0);
+            checkBackupFilePath(path, context->getConfigRef(), context->getPath());
+            info.args[0] = path.string();
+            return toNormalizedStringImpl(info);
+        }
+
+#if USE_AZURE_BLOB_STORAGE
+        if (info.backup_engine_name == "AzureBlobStorage" && (info.args.size() == 3 || info.args.size() == 5))
+        {
+            const String connection_url = getStringArgForNormalizedIdentity(info.args[0], info.backup_engine_name, 0);
+            const String container_name = getStringArgForNormalizedIdentity(info.args[1], info.backup_engine_name, 1);
+            const String blob_path = getStringArgForNormalizedIdentity(info.args[2], info.backup_engine_name, 2);
+            std::optional<String> account_name;
+            std::optional<String> account_key;
+            if (info.args.size() == 5)
+            {
+                account_name = getStringArgForNormalizedIdentity(info.args[3], info.backup_engine_name, 3);
+                account_key = getStringArgForNormalizedIdentity(info.args[4], info.backup_engine_name, 4);
+            }
+
+            auto connection_params = getAzureConnectionParams(
+                connection_url,
+                container_name,
+                account_name,
+                account_key,
+                std::nullopt,
+                std::nullopt,
+                context);
+
+            info.args.clear();
+            info.args.emplace_back(connection_params.getConnectionURL());
+            info.args.emplace_back(connection_params.getContainer());
+            info.args.emplace_back(blob_path);
+            return toNormalizedStringImpl(info);
+        }
+#endif
+
+        return toNormalizedStringImpl(info);
+    };
+
+    if (id_arg.empty())
+        return normalize_with_context(*this);
+
+    validateBackupInfoShapeForNormalizedIdentity(*this, context);
+
+    auto collection = getNamedCollection(context);
+    BackupInfo resolved = *this;
+    resolved.id_arg.clear();
+    resolved.kv_args.clear();
+    resolved.function_arg = nullptr;
+    resolved.args.clear();
+
+    if (backup_engine_name == "S3")
+    {
+        String url = collection->get<String>("url");
+        if (collection->has("filename"))
+            url = appendPath(url, collection->get<String>("filename"));
+        if (!args.empty())
+            url = appendPath(url, getStringArgForNormalizedIdentity(args[0], backup_engine_name, 0));
+
+        resolved.args.emplace_back(url);
+        return normalize_with_context(resolved);
+    }
+
+    if (backup_engine_name == "AzureBlobStorage")
+    {
+        String connection_url = collection->getAnyOrDefault<String>({"connection_string", "storage_account_url"}, "");
+        String container_name = collection->get<String>("container");
+        String blob_path = collection->getOrDefault<String>("blob_path", "");
+        if (!args.empty())
+            blob_path = getStringArgForNormalizedIdentity(args[0], backup_engine_name, 0);
+
+        resolved.args.emplace_back(connection_url);
+        resolved.args.emplace_back(container_name);
+        resolved.args.emplace_back(blob_path);
+        return normalize_with_context(resolved);
+    }
+
+    return normalize_with_context(*this);
 }
 
 bool BackupInfo::canCopyS3CredentialsTo(const BackupInfo & dest) const
@@ -355,37 +862,31 @@ NamedCollectionPtr BackupInfo::getNamedCollection(ContextPtr context) const
     if (id_arg.empty())
         return nullptr;
 
-    /// Load named collections (both from config and SQL-defined)
-    NamedCollectionFactory::instance().loadIfNot();
+    if (!context)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Context is required to resolve named collection `{}`", id_arg);
 
-    auto collection = NamedCollectionFactory::instance().tryGet(id_arg);
-    if (!collection)
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "There is no named collection `{}`", id_arg);
-
-    /// Check access rights for the named collection
-    context->checkAccess(AccessType::NAMED_COLLECTION, id_arg);
-
-    /// Apply key-value overrides from the query (e.g., url='...', blob_path='...')
-    if (!kv_args.empty())
+    if (frozen_named_collection)
     {
-        auto mutable_collection = collection->duplicate();
-        auto params_from_query = getParamsMapFromAST(kv_args, context);
-        const auto allow_override_by_default = context->getSettingsRef()[Setting::allow_named_collection_override_by_default];
-        for (const auto & [key, value] : params_from_query)
-        {
-            /// Enforce the same override permission as the table-function/storage paths
-            /// (`tryGetNamedCollectionWithOverrides`): a non-overridable key (e.g. an operator-static endpoint or
-            /// credentials) must not be redirected from the query, otherwise the collection's static credentials
-            /// could be reused against a user-chosen endpoint under the S3 credential restriction.
-            if (!mutable_collection->isOverridable(key, allow_override_by_default))
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Override not allowed for '{}'", key);
-            mutable_collection->setOrUpdate<String>(key, fieldToString(value), {});
-            mutable_collection->markQueryOverridden(key);
-        }
-        collection = std::move(mutable_collection);
+        context->checkAccess(AccessType::NAMED_COLLECTION, id_arg);
+        return frozen_named_collection;
     }
 
-    return collection;
+    ASTs collection_args;
+    collection_args.reserve(1 + kv_args.size());
+    collection_args.push_back(make_intrusive<ASTIdentifier>(id_arg));
+    collection_args.insert(collection_args.end(), kv_args.begin(), kv_args.end());
+
+    return tryGetNamedCollectionWithOverrides(collection_args, context, /* throw_unknown_collection = */ true);
+}
+
+BackupInfo BackupInfo::freezeNamedCollection(ContextPtr context) const
+{
+    if (id_arg.empty())
+        return *this;
+
+    BackupInfo res = *this;
+    res.frozen_named_collection = getNamedCollection(context)->duplicate();
+    return res;
 }
 
 }
