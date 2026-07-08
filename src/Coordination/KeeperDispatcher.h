@@ -8,7 +8,10 @@
 #include <Common/ThreadPool.h>
 #include <Common/ConcurrentBoundedQueue.h>
 #include <Poco/Util/AbstractConfiguration.h>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <unordered_set>
 #include <Coordination/KeeperServer.h>
 #include <Coordination/Keeper4LWInfo.h>
@@ -46,6 +49,8 @@ private:
     ThreadFromGlobalPool session_cleaner_thread;
     /// TTL expiry: leader enqueues TryRemove for expired empty nodes
     ThreadFromGlobalPool ttl_garbage_collector_thread;
+    /// Container cleanup: leader enqueues TryRemove for childless container nodes
+    ThreadFromGlobalPool container_garbage_collector_thread;
     /// Dumping new snapshots to disk
     ThreadFromGlobalPool snapshot_thread;
     /// Apply or wait for configuration changes
@@ -76,6 +81,15 @@ private:
     /// Set before the full shutdown() to allow handlers to exit promptly.
     std::atomic<bool> shutting_down{false};
 
+    /// Wakes the TTL/container garbage collector threads from their inter-tick wait, so
+    /// shutdown does not have to block for a full GC period (up to `container_gc_period_ms`,
+    /// 60s by default). Woken from both `signalShutdown` and `shutdown`.
+    std::mutex background_wait_mutex;
+    std::condition_variable background_wait_cv;
+
+    /// Sleep for `period` between GC-loop ticks, returning early once shutdown is requested.
+    void interruptibleSleep(std::chrono::milliseconds period);
+
     /// Thread clean disconnected sessions from memory
     void sessionCleanerTask();
     /// Thread create snapshots in the background
@@ -93,6 +107,7 @@ private:
     void checkReconfigCommandActions(Poco::JSON::Object::Ptr reconfig_command);
 
     void garbageCollectorThread(size_t batch_size);
+    void containerGarbageCollectorThread(size_t batch_size, UInt64 max_never_used_interval_ms);
 
     void onSessionIDResponse(const Coordination::ZooKeeperResponsePtr & response) noexcept;
 
@@ -123,8 +138,9 @@ public:
     /// Process reconfiguration 4LW command: rcfg, it's another option to update cluster configuration
     Poco::JSON::Object::Ptr reconfigureClusterFromReconfigureCommand(Poco::JSON::Object::Ptr reconfig_command);
 
-    /// Signal TCP handlers to close connections before the full shutdown.
-    void signalShutdown() { shutting_down.store(true, std::memory_order_relaxed); }
+    /// Signal TCP handlers to close connections before the full shutdown, and wake the
+    /// GC threads from their inter-tick wait so they exit promptly.
+    void signalShutdown();
 
     /// Returns true if signalShutdown() was called.
     bool isShuttingDown() const { return shutting_down.load(std::memory_order_relaxed); }
