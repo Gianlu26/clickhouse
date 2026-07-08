@@ -1991,6 +1991,14 @@ void TCPHandler::receiveHello()
             LOG_WARNING(LogFrequencyLimiter(log, 10),
                         "Using deprecated interserver protocol because the client is too old. Consider upgrading all nodes in cluster.");
         processClusterNameAndSalt();
+
+        /// Reject interserver mode unless the cluster has a `<secret>`; otherwise any client
+        /// could enter interserver mode and exercise pre-auth protocol packets. `getCluster`
+        /// throws `CLUSTER_DOESNT_EXIST` for an unknown cluster, which we deliberately let propagate.
+        if (server.context()->getCluster(cluster)->getSecret().empty())
+            throw Exception(ErrorCodes::AUTHENTICATION_FAILED,
+                "Interserver authentication failed: cluster '{}' is not configured with a secret", cluster);
+
         return;
     }
 
