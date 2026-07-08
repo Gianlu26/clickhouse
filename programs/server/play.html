@@ -4409,6 +4409,175 @@ let elapsed_ns = 0;
 
 const default_format = 'JSONStringsEachRowWithProgress';
 
+/// Low-level marker for an exception raised after the HTTP response body has already started.
+/// Exceptions are normally reported by the output format itself — `JSONEachRowWithProgress` writes
+/// a `{"exception":...}` line when it finalizes, and that still happens. But there is also a newer,
+/// format-agnostic transport-level mechanism: when the HTTP write buffer
+/// (`WriteBufferFromHTTPServerResponse::cancelWithException`) is cancelled with an error after the
+/// body has already been sent, it appends this marker block and breaks the HTTP framing. The Web UI
+/// has to handle it in addition to the `{"exception":...}` line. The block looks like:
+///
+///     \r\n
+///     __exception__\r\n
+///     <TAG>\r\n
+///     <error message, may span several lines>\n
+///     <message_length> <TAG>\r\n
+///     __exception__\r\n
+///
+/// where <TAG> is a random 16-character string repeated to delimit the message unambiguously even
+/// if the message itself contains the marker text.
+const EXCEPTION_MARKER = '__exception__';
+
+/// Extract the error message from a `__exception__` marker block embedded anywhere in `text`
+/// (typically at the very end of a streamed response). Returns the message string, or null if no
+/// complete block is present. A complete block is a tag line, the message, a `<length> <TAG>` trailer
+/// line, and a closing `__exception__` line; the message is everything between the tag and the trailer,
+/// so it is recovered verbatim regardless of its own content.
+///
+/// `expected_tag`, when supplied, is the value of the `X-ClickHouse-Exception-Tag` response header. The
+/// server picks a fresh random tag per response and repeats it inside the marker block (see
+/// `WriteBufferFromHTTPServerResponse::cancelWithException`), so a genuine transport marker always
+/// carries exactly that tag. Requiring the match rejects a *successful* query whose own output merely
+/// mimics the marker shape — the client cannot know the random per-response tag. For example
+/// `SELECT arrayJoin(['__exception__','0123456789abcdef','hello','5 0123456789abcdef','__exception__']) FORMAT TSV`
+/// is a fully-framed lookalike, but its tag will not match the header, so it is not treated as a failure.
+/// Callers that already know the query failed and have no header at hand (history/snapshot restore) omit
+/// the argument to extract the message without verifying.
+function parseExceptionMarker(text, expected_tag)
+{
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; ++i)
+    {
+        if (lines[i].replace(/\r$/, '') !== EXCEPTION_MARKER) continue;
+
+        const tag = (lines[i + 1] ?? '').replace(/\r$/, '');
+        if (!tag) continue;
+        /// A genuine marker reuses the per-response header tag; a mismatch means this is ordinary output
+        /// that merely looks like a marker, so keep scanning rather than reporting a false failure.
+        if (expected_tag !== undefined && tag !== expected_tag) continue;
+
+        /// The message ends at the trailer line `<length> <TAG>`; the length lets the server bound
+        /// the message, but here the tag alone is enough to locate the boundary unambiguously.
+        const trailer = ' ' + tag;
+        const message_lines = [];
+        for (let j = i + 2; j < lines.length; ++j)
+        {
+            const stripped = lines[j].replace(/\r$/, '');
+            /// Commit to a failure only for a fully-framed block: the `<length> <TAG>` trailer must be
+            /// immediately followed by the closing `__exception__` line (see the server's
+            /// `WriteBufferFromHTTPServerResponse::cancelWithException`). A lone `<digits> <TAG>` line is
+            /// not proof of a marker — successful output can legitimately contain one, e.g.
+            /// `SELECT arrayJoin(['__exception__', 'x', 'hello', '6 x'])` (tag `x`, trailer `6 x`), which
+            /// without the closing check would be misread as the error "hello".
+            if (/^\d+$/.test(stripped.slice(0, stripped.length - trailer.length)) && stripped.endsWith(trailer)
+                && (lines[j + 1] ?? '').replace(/\r$/, '') === EXCEPTION_MARKER)
+                return message_lines.join('\n');
+            message_lines.push(lines[j]);
+        }
+        return null;   /// Block started but its closing trailer + marker have not arrived yet.
+    }
+    return null;
+}
+
+/// Reverse the escaping `writeXMLStringForTextElement` applies to an `XML`-format text node: it only
+/// ever produces `&lt;` (for `<`) and `&amp;` (for `&`). Unescape `&amp;` last so a literal `&lt;`
+/// in the message (written as `&amp;lt;`) is not turned into `<`.
+function unescapeXMLText(s)
+{
+    return s.replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+}
+
+/// Formats whose entire response body is a single JSON document, so an in-band failure surfaces as a
+/// top-level `"exception"` string (or, for `GeoJSON`, a trailing `{"exception":...}` element of the
+/// `features` array) that can be read out unambiguously — a successful document of these formats
+/// never carries one. Each-row formats are intentionally absent (see `parseInbandException`).
+const SINGLE_DOCUMENT_JSON_FORMATS = new Set([
+    'JSON', 'JSONStrings', 'JSONCompact', 'JSONCompactStrings',
+    'JSONColumns', 'JSONColumnsWithMetadata', 'JSONObjectEachRow', 'GeoJSON']);
+
+/// Detect a format-level exception that an output format wrote in-band after the response body had
+/// already started (`http_write_exception_in_output_format`, on by default), so the raw branch can
+/// flag the query as failed instead of finishing green. Returns the error message, or null.
+///
+/// ClickHouse writes this exception differently per format, and only some encodings can be told apart
+/// from successful output. This probes exactly the unambiguous ones:
+///   - single-document JSON (`JSON`, `JSONCompact`, `JSONColumns`, `JSONObjectEachRow`, `GeoJSON`, ...):
+///     a top-level `"exception"` string, or a trailing `{"exception":...}` feature for `GeoJSON`;
+///   - `*WithProgress` row streams: a terminal top-level `{"exception":...}` line (every row is
+///     wrapped as `{"row":...}` / `{"progress":...}`, so a bare `{"exception":...}` line is the failure);
+///   - `XML`: the top-level `<exception>` trailer (a one-tab direct child of `<result>`; a row field
+///     named `exception` is far more deeply indented, so it cannot be mistaken for the trailer).
+///
+/// It deliberately does NOT probe the bare each-row formats: `JSONEachRow` / `JSONStringsEachRow` /
+/// `JSONLines` write the failure as a `{"exception":...}` object line — identical to a successful row
+/// that happens to have an `exception` column — and `JSONCompactEachRow` / `JSONCompactStringsEachRow`
+/// write it as `["..."]`, identical to a single-column row. Their in-band failure line is byte-for-byte
+/// a valid row, so flagging it could mark a successful query as failed. Non-JSON row formats (`TSV`,
+/// `CSV`, `Pretty`, ...) do not write exceptions in-band at all — they signal a mid-stream failure with
+/// the transport-level `__exception__` marker instead.
+function parseInbandException(text, format)
+{
+    /// The format may be missing: an error snapshot saved when `fetch` failed before the response
+    /// headers arrived (`Network error`, an early `AbortError`, the direct-browser
+    /// `ERR_INCOMPLETE_CHUNKED_ENCODING`) carries no `X-ClickHouse-Format`, so the restore paths
+    /// call this with `format === undefined`. Bail out before touching string methods on it —
+    /// otherwise the restore would throw a `TypeError` instead of showing the saved error text.
+    if (typeof format !== 'string') return null;
+
+    if (format == 'XML')
+    {
+        /// `XMLRowOutputFormat` writes the in-band failure as a top-level `<exception>` element, indented
+        /// with a single tab as a direct child of `<result>` (see `writeException`). A row field that
+        /// happens to be named `exception` is written far more deeply (`\t\t\t<exception>` inside a
+        /// `\t\t<row>`), so anchor to the one-tab top-level element — otherwise a successful
+        /// `SELECT 'ok' AS exception FORMAT XML` would be misread as a failure. The message text is
+        /// XML-escaped (`<` → `&lt;`), so it can never contain a literal `<exception>` / `</exception>`.
+        const m = text.match(/^\t<exception>([\s\S]*?)<\/exception>/m);
+        return m ? unescapeXMLText(m[1]) : null;
+    }
+
+    if (!format.startsWith('JSON') && format != 'GeoJSON') return null;
+    if (!text.includes('"exception"')) return null;   /// cheap guard before parsing/scanning the body
+
+    /// `*WithProgress` formats wrap every row, so a standalone top-level `{"exception":...}` line —
+    /// always the terminal content line — is unambiguously the failure.
+    if (format.includes('WithProgress'))
+    {
+        const trimmed = text.replace(/\s+$/, '');
+        const last_line = trimmed.slice(trimmed.lastIndexOf('\n') + 1);
+        if (last_line.startsWith('{"exception"'))
+        {
+            try {
+                const data = JSON.parse(last_line);
+                if (typeof data.exception === 'string') return data.exception;
+            } catch (e) { /* not a standalone exception line */ }
+        }
+        return null;
+    }
+
+    /// Single-document formats: parse the whole body and read the failure out of the one object.
+    if (SINGLE_DOCUMENT_JSON_FORMATS.has(format))
+    {
+        try {
+            const data = JSON.parse(text);
+            if (data && typeof data === 'object')
+            {
+                if (typeof data.exception === 'string') return data.exception;
+                /// `GeoJSON`: `{"type":"FeatureCollection","features":[..., {"exception":...}]}`. The
+                /// appended element has no `type`, so it cannot be mistaken for a real `Feature`.
+                if (Array.isArray(data.features) && data.features.length)
+                {
+                    const last = data.features[data.features.length - 1];
+                    if (last && typeof last.exception === 'string' && last.type === undefined)
+                        return last.exception;
+                }
+            }
+        } catch (e) { /* not a single JSON document */ }
+    }
+
+    return null;
+}
+
 let controller = null;
 /// Execute a single query, rendering results into the given targetResultEl.
 /// Returns { format, reply, response_ok, is_table, is_raw, is_chart, is_image, is_error }.
@@ -4456,6 +4625,10 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
         /// Detect image results (e.g. `FORMAT PNG`) by the response `Content-Type` rather than by
         /// parsing the query, so any format that emits an image is rendered inline as a picture.
         const content_type = response.headers.get('Content-Type') ?? '';
+        /// The random per-response tag the server repeats inside a transport `__exception__` marker
+        /// block; passing it to `parseExceptionMarker` tells a genuine marker apart from successful
+        /// output that merely mimics the marker shape (the client cannot know this random tag).
+        const exception_tag = response.headers.get('X-ClickHouse-Exception-Tag');
 
         if (!response.ok) {
             is_error = true;
@@ -4486,26 +4659,69 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
             const decoder = new TextDecoder();
 
             let buffer = '';
+            let marker_seen = false;      /// once the `__exception__` block starts, stop parsing rows
+            let stream_exception = null;  /// the error message, from either signalling method
             while (true) {
-                const { done, value } = await reader.read();
+                let done, value;
+                try {
+                    ({ done, value } = await reader.read());
+                } catch (e) {
+                    /// After writing the `__exception__` block the server intentionally breaks the
+                    /// HTTP framing (it omits the terminating chunk to signal the error), so the
+                    /// reader may reject with a network `TypeError`. If the marker was already seen
+                    /// that is expected — parse the buffered block below. Otherwise it is a genuine
+                    /// transport failure, so let the outer handler report it.
+                    if (marker_seen && e instanceof TypeError) break;
+                    throw e;
+                }
                 if (posted_request_num != request_num) { return { cancelled: true }; }
                 if (done) break;
 
                 let new_content = decoder.decode(value, { stream: true });
-                buffer += new_content;
                 reply += new_content;
+
+                /// Once the marker block has started, the remainder of the stream is that block
+                /// (message + trailer), not JSON rows: keep accumulating `reply` for the parser
+                /// (invoked after the loop) and stop feeding lines to `JSON.parse`.
+                if (marker_seen) continue;
+
+                buffer += new_content;
 
                 let lines = buffer.split('\n');
                 let fragment = document.createDocumentFragment();
 
                 let cont = true;
-                for (const line of lines.slice(0, -1)) {
+                for (let idx = 0; idx < lines.length; ++idx) {
+                    const line = lines[idx];
+                    /// The `__exception__` marker signals an exception raised after the body already
+                    /// started (see `EXCEPTION_MARKER`). It always occupies whole lines, so match the
+                    /// line exactly (ignoring the trailing `\r`) — this is robust to chunk-boundary
+                    /// splits, and a row value that merely contains the text is `{"row":...}` and
+                    /// never equals the marker. Everything from here on is the block, not rows: stop
+                    /// parsing and leave it in `reply` for `parseExceptionMarker` after the loop.
+                    if (line.replace(/\r$/, '') === EXCEPTION_MARKER) { marker_seen = true; break; }
+                    /// The last line is a partial row (or a partial marker); keep it in `buffer`.
+                    if (idx == lines.length - 1) break;
+                    /// Skip blank/whitespace-only lines: `JSON.parse` on them throws
+                    /// ("Unexpected end of JSON input"). The marker block is framed by `\r\n`, so
+                    /// its leading bare-`\r` line is skipped here too.
+                    if (line.trim().length == 0) continue;
                     const data = JSON.parse(line);
+                    /// The other way an exception is signalled: with `http_write_exception_in_output_format`
+                    /// the format writes a `{"exception":...}` line (this is the pre-marker mechanism, and
+                    /// it can still arrive mid-stream after a 200). Treat it as a failure — like the marker
+                    /// — rather than letting the query fall through to the success path below.
+                    if (data.exception) { stream_exception = data.exception; cont = false; break; }
                     cont = targetResultEl.update(data, fragment);
                     if (!cont) { break; }
                 }
 
                 targetResultEl.flushFragment(fragment);
+
+                /// The marker block keeps arriving after this: do not abort (that could truncate it)
+                /// and do not carry the marker text as an unfinished row — just keep draining into
+                /// `reply`. The marker line and the rest stay in `buffer` (unused once `marker_seen`).
+                if (marker_seen) continue;
 
                 if (!cont)
                 {
@@ -4513,6 +4729,30 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
                     break;
                 }
                 buffer = lines[lines.length - 1];
+            }
+
+            /// The `__exception__` marker (the newer, format-agnostic mechanism) is parsed out of the
+            /// full reply after the stream ended; the format-level `{"exception":...}` line is already
+            /// captured in `stream_exception` above.
+            if (marker_seen && stream_exception === null) {
+                stream_exception = parseExceptionMarker(reply, exception_tag)
+                    ?? "The query failed after the response body had already started, but the error message could not be parsed.";
+            }
+
+            /// Either way, the query failed after its response body had already started streaming. Keep
+            /// any partial rows that arrived (they are already flushed into the table): finish their
+            /// totals/coloring so they look consistent, then render the error beneath them. If nothing
+            /// but a header arrived, hide the empty table so only the error shows.
+            if (stream_exception !== null) {
+                if (targetResultEl.rowCount > 0) {
+                    targetResultEl.renderTotals();
+                    targetResultEl.applyColumnColors();
+                    targetResultEl.transposeIfNeeded();
+                } else {
+                    targetResultEl.clear();
+                }
+                targetResultEl.renderError(stream_exception);
+                return { format, reply, response_ok: false, is_table: false, is_raw: false, is_chart: false, is_image: false, is_error: true };
             }
         } else if (format == 'JSONCompactColumns') {
             is_chart = true;
@@ -4526,16 +4766,89 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
 
+            /// A query can fail after its HTTP response body has already started streaming (the status
+            /// is already committed to 200). This branch renders an explicitly-requested streamed
+            /// format (e.g. `FORMAT JSONEachRowWithProgress`, `TSV`, ...) verbatim, so — like the table
+            /// branch above — it must recognize the same two mid-stream failure signals, otherwise a
+            /// failed query would finish in the success state:
+            ///   1. the format-agnostic transport-level `__exception__` marker (see `EXCEPTION_MARKER`),
+            ///      used by formats that do not write exceptions in-band (`TSV`, `CSV`, `Pretty`, ...);
+            ///   2. the in-band `{"exception":...}` a JSON output format writes when
+            ///      `http_write_exception_in_output_format` is set (the default) — see `parseInbandException`.
+            /// The raw output that arrived before the failure is still shown; the error is rendered beneath.
             let buffer = '';
+            let marker_seen = false;      /// a candidate `__exception__` line was seen; stop echoing from it
+            let marker_framing_broken = false;   /// the server broke HTTP framing after the marker (see below)
+            let held_back = '';           /// output withheld from the candidate marker line onward (see below)
+            let stream_exception = null;
             while (true) {
-                const { done, value } = await reader.read();
+                let done, value;
+                try {
+                    ({ done, value } = await reader.read());
+                } catch (e) {
+                    /// After the `__exception__` block the server intentionally breaks the HTTP framing,
+                    /// so the reader may reject with a `TypeError`; that is expected once the marker was
+                    /// seen (the block is parsed below). Otherwise it is a genuine transport failure.
+                    if (marker_seen && e instanceof TypeError) { marker_framing_broken = true; break; }
+                    throw e;
+                }
                 if (done) break;
 
                 let new_content = decoder.decode(value, { stream: true });
                 reply += new_content;
 
                 if (posted_request_num != request_num) { return { cancelled: true }; }
-                targetResultEl.updateRaw(new_content);
+
+                /// After a candidate marker line, withhold the rest of the stream instead of echoing it:
+                /// it is either the marker block (kept hidden) or — if the framing turns out incomplete —
+                /// ordinary output that is re-echoed after the loop. Keep accumulating `reply` regardless.
+                if (marker_seen) { held_back += new_content; continue; }
+
+                /// The marker occupies whole lines, so echo only complete lines and hold the last
+                /// (possibly partial) line in `buffer` — this matches the marker robustly across
+                /// chunk-boundary splits and never echoes the marker block itself into the raw view.
+                buffer += new_content;
+                let lines = buffer.split('\n');
+                let output = '';
+                for (let idx = 0; idx < lines.length; ++idx) {
+                    /// A complete line equal to the marker is only a *candidate*: a successful query can
+                    /// legitimately emit one (e.g. `SELECT '__exception__' FORMAT TSV`). Stop echoing from
+                    /// here and decide after the loop, once the full marker framing is known.
+                    if (lines[idx].replace(/\r$/, '') === EXCEPTION_MARKER) {
+                        marker_seen = true;
+                        held_back = lines.slice(idx).join('\n');
+                        break;
+                    }
+                    /// The last line may be a partial row or a partial marker; keep it in `buffer`.
+                    if (idx == lines.length - 1) break;
+                    output += lines[idx] + '\n';
+                }
+                if (output) targetResultEl.updateRaw(output);
+                if (!marker_seen) buffer = lines[lines.length - 1];
+            }
+
+            if (marker_seen) {
+                /// A genuine transport marker is a fully-framed `__exception__ <TAG> ... <len> <TAG>
+                /// __exception__` block that `parseExceptionMarker` can extract; if it can, render the
+                /// error. If it cannot, the candidate line was ordinary output that merely equalled the
+                /// marker (the server did not break the framing) — re-echo the withheld output and finish
+                /// normally. The lone exception is a genuine but unparsable block, recognized by the
+                /// broken HTTP framing, for which we still report a generic failure rather than echo it.
+                stream_exception = parseExceptionMarker(reply, exception_tag);
+                if (stream_exception === null && marker_framing_broken)
+                    stream_exception = "The query failed after the response body had already started, but the error message could not be parsed.";
+                else if (stream_exception === null && held_back.length)
+                    targetResultEl.updateRaw(held_back);
+            } else {
+                /// Flush the final line (a stream need not end with a newline).
+                if (buffer.length) targetResultEl.updateRaw(buffer);
+                /// No transport marker: a JSON output format may still have reported the failure in-band.
+                stream_exception = parseInbandException(reply, format);
+            }
+
+            if (stream_exception !== null) {
+                targetResultEl.renderError(stream_exception);
+                return { format, reply, response_ok: false, is_table: false, is_raw: false, is_chart: false, is_image: false, is_error: true };
             }
         }
 
@@ -4843,7 +5156,14 @@ async function renderSnapshotIntoElement(el, snap, token) {
                 break;
             }
         }
-        if (!has_exception) el.renderError(snap.data);
+        if (!has_exception) {
+            /// A mid-stream failure is saved as the raw reply, which ends with a low-level
+            /// `__exception__` marker block rather than a `{"exception":...}` line, or (for a
+            /// single-object JSON format) carries the failure as an in-band `exception` field.
+            /// Recover the message so the restored result shows the real error, not the raw bytes.
+            const message = parseExceptionMarker(snap.data) ?? parseInbandException(snap.data, format);
+            el.renderError(message ?? snap.data);
+        }
         return;
     }
 
@@ -5068,7 +5388,12 @@ async function restoreFromHistory(state, token) {
             }
         }
         if (!has_exception) {
-            resultEl.renderError(result.data);
+            /// A mid-stream failure is saved as the raw reply, which ends with a low-level
+            /// `__exception__` marker block rather than a `{"exception":...}` line, or (for a
+            /// single-object JSON format) carries the failure as an in-band `exception` field.
+            /// Recover the message so the restored result shows the real error, not the raw bytes.
+            const message = parseExceptionMarker(result.data) ?? parseInbandException(result.data, format);
+            resultEl.renderError(message ?? result.data);
         }
 
         progressEl.clear();
