@@ -1,0 +1,21 @@
+-- 1. WITH TOTALS with cascades on but make_distributed_plan off: must be a plain single-node query
+0	99500
+1	99700
+2	99900
+3	100100
+4	100300
+
+0	499500
+-- 2. Plain aggregation, same settings
+0	99500
+1	99700
+2	99900
+3	100100
+4	100300
+-- 3. With both settings on, WITH TOTALS is rejected (fail-close)
+-- 4. LOCAL JOIN is rejected (fail-close)
+2000
+-- 5. force_aggregation_in_order is rejected (in-order aggregation is not serializable)
+-- 6. Trivial count works under Cascades
+1000
+-- 7. A read without clone support is rejected (fail-close)

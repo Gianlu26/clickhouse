@@ -16,6 +16,19 @@
 namespace DB
 {
 
+/// Returns the number of worker hosts available for distributed plan execution.
+/// Reads from `stateless_worker_client.cluster` config.
+size_t getDistributedWorkerCount(ContextPtr context);
+
+/// Returns the value of `_internal_cascades_cluster_node_count` query parameter,
+/// or 0 if not set. Used by the optimizer to determine cluster size and by the
+/// executor to cap the host list.
+size_t getCascadesClusterNodeCountParam(ContextPtr context);
+
+/// Task budget for the Cascades optimizer, overridable via the
+/// `_internal_cascades_task_limit` query parameter (0 or absent -> default_limit).
+size_t getCascadesTaskLimitParam(ContextPtr context, size_t default_limit);
+
 /// Network endpoint of a worker, resolved on the initiator from the cluster config (and
 /// server-level defaults). Both ports may differ per node so several workers can share a host.
 struct WorkerAddress
@@ -107,9 +120,10 @@ struct ExchangeStreamSources
     UnorderedMapWithMemoryTracking<String, StreamSourceAddress> stream_hosts;
 };
 
-/// Minimal serialization version: v1 if every producer uses the server-level exchange port (a v1 worker
-/// derives it locally), else v2.
-UInt64 chooseTaskSerializationVersion(const ExchangeStreamSources & exchange_stream_sources, UInt64 server_exchange_port);
+/// Minimal serialization version for a task. A version-1 task carries no per-stream ports: the
+/// receiving worker dials every producer on its own fallback exchange port. So v1 is safe only
+/// when every producer's port equals the destination worker's exchange port; else v2.
+UInt64 chooseTaskSerializationVersion(const ExchangeStreamSources & exchange_stream_sources, UInt64 destination_exchange_port);
 
 /// Contains all info to send a task to remote worker
 struct DistributedQueryTaskDescription

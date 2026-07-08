@@ -1,4 +1,6 @@
--- Tags: long, no-fasttest
+-- Tags: long, no-fasttest, no-flaky-check
+-- no-flaky-check: every distributed-plan statement pays for a full optimizer run and multi-stage
+-- execution, which is ~50x slower in debug builds; the flaky check's repeated runs exceed its budget.
 -- Test that the old heuristic-based distributed join (tryMakeDistributedJoin)
 -- supports all join kinds and picks the correct distribution strategy.
 --
@@ -15,6 +17,7 @@
 SET explain_query_plan_default = 'legacy';
 SET enable_analyzer = 1;
 SET make_distributed_plan = 1;
+SET enable_cascades_optimizer = 0;
 SET enable_parallel_replicas = 0;
 SET query_plan_use_new_logical_join_step = 1;
 SET distributed_plan_default_shuffle_join_bucket_count = 2;

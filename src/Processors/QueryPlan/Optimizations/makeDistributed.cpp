@@ -7,6 +7,8 @@
 #include <Processors/QueryPlan/BuildRuntimeFilterStep.h>
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/FilterStep.h>
+#include <Processors/QueryPlan/ReadFromPreparedSource.h>
+#include <Processors/QueryPlan/SortingStep.h>
 #include <Processors/QueryPlan/AggregatingStep.h>
 #include <Processors/QueryPlan/MergingAggregatedStep.h>
 #include <Processors/QueryPlan/TotalsHavingStep.h>
@@ -44,6 +46,44 @@ namespace ErrorCodes
 namespace QueryPlanOptimizations
 {
 
+bool canExecuteRemotely(const QueryPlan::Node & node);
+
+/// True if all steps can be sent to a remote stateless worker.
+bool canExecuteRemotely(const QueryPlan::Node & node)
+{
+    if (node.children.empty())
+    {
+        if (typeid_cast<const ReadFromMergeTree *>(node.step.get()))
+            return true;
+        return node.step->isSerializable();
+    }
+    for (const auto * child : node.children)
+        if (!canExecuteRemotely(*child))
+            return false;
+    return true;
+}
+
+bool planContainsLogicalExchange(const QueryPlan::Node & root);
+
+/// True if any step in the plan is a logical exchange (Gather/Scatter/Shuffle/Broadcast). These have a
+/// no-op `transformPipeline`; `makeDistributedPlan` is the only thing that turns them into real
+/// send/receive stages. If such a step ever reaches ordinary local execution it silently drops the
+/// merge/redistribution it stands for.
+bool planContainsLogicalExchange(const QueryPlan::Node & root)
+{
+    std::vector<const QueryPlan::Node *> stack = {&root};
+    while (!stack.empty())
+    {
+        const auto * node = stack.back();
+        stack.pop_back();
+        if (dynamic_cast<const LogicalExchangeStep *>(node->step.get()))
+            return true;
+        for (const auto * child : node->children)
+            stack.push_back(child);
+    }
+    return false;
+}
+
 /// A bucket count sizes the exchange fan-out: each bucket becomes a separate task and a scatter
 /// output port. The cap limits memory consumption.
 constexpr UInt64 MAX_DISTRIBUTED_PLAN_BUCKET_COUNT = 256;
@@ -67,13 +107,16 @@ void optimizeExchanges(QueryPlan::Node & root);
 void materializeConstantsForSetOperationBranches(QueryPlan::Node & root, QueryPlan::Nodes & nodes);
 bool planHasUnsupportedDistributedStep(const QueryPlan::Node & root);
 void checkDistributedReadSupported(const QueryPlan::Node & root);
+void checkCascadesSupported(const QueryPlan::Node & root);
+void convertLogicalJoinsForLocalExecution(QueryPlan::Node & root, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings);
 Strings makeListOfShardsForReadStep(const IQueryPlanStep * read_step);
 String dumpQueryPlanShort(const QueryPlan & query_plan);
 DistributedQueryPlan makeDistributedPlan(QueryPlan::Nodes nodes, QueryPlan::Node * root, const QueryPlanOptimizationSettings & optimization_settings);
 
 /// Returns true if the plan contains a step the distributed pipeline cannot handle yet: WITH TOTALS
-/// (TotalsHaving) needs a separate totals stream that the exchange protocol does not carry, and
-/// ROLLUP/CUBE feed subtotals from a step the exchanges do not support. Such plans stay single-node.
+/// (TotalsHaving) needs a separate totals stream that the exchange protocol does not carry,
+/// ROLLUP/CUBE feed subtotals from a step the exchanges do not support, and a PASTE join pairs
+/// rows by position, which no exchange preserves. Such plans stay single-node.
 bool planHasUnsupportedDistributedStep(const QueryPlan::Node & root)
 {
     std::vector<const QueryPlan::Node *> stack = {&root};
@@ -88,6 +131,11 @@ bool planHasUnsupportedDistributedStep(const QueryPlan::Node & root)
             || typeid_cast<const RollupStep *>(step)
             || typeid_cast<const CubeStep *>(step)
             || typeid_cast<const ExtremesStep *>(step))
+            return true;
+        /// A PASTE join pairs rows by position. An exchange below it (e.g. a gather over a
+        /// distributed read) reorders rows arbitrarily and silently changes the pairing.
+        if (const auto * join_step = typeid_cast<const JoinStepLogical *>(step);
+            join_step && join_step->getJoinOperator().kind == JoinKind::Paste)
             return true;
         for (const auto * child : node->children)
             stack.push_back(child);
@@ -125,6 +173,75 @@ void checkDistributedReadSupported(const QueryPlan::Node & root)
                     throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                         "make_distributed_plan does not support a distributed read exposing the {} virtual column", column);
         }
+
+        for (const auto * child : node->children)
+            stack.push_back(child);
+    }
+}
+
+/// The local fallback executes the plan directly, so the logical joins kept for distributed
+/// planning must be converted here; the distributed path converts them when a worker rebuilds
+/// its fragment.
+void convertLogicalJoinsForLocalExecution(QueryPlan::Node & root, QueryPlan::Nodes & nodes, const QueryPlanOptimizationSettings & optimization_settings)
+{
+    QueryPlanOptimizationSettings local_settings = optimization_settings;
+    local_settings.make_distributed_plan = false;
+    local_settings.keep_logical_steps = false;
+
+    Stack stack;
+    traverseQueryPlan(stack, root,
+        [](auto &) {},
+        [&](auto & frame_node)
+        {
+            convertLogicalJoinToPhysical(frame_node, nodes, local_settings);
+        });
+}
+
+/// Throws if the Cascades optimizer cannot distribute this step correctly.
+static void checkStepSupportedByCascades(const IQueryPlanStep & step)
+{
+    /// These reads have no `clone` support, and the Cascades plan builder clones every step of
+    /// the winning plan; reject them up front instead of failing in the middle of optimization.
+    /// (`ReadFromStorageStep`, e.g. a `viewExplain` read, derives from `ReadFromPreparedSource`.)
+    if (dynamic_cast<const ReadFromPreparedSource *>(&step))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "make_distributed_plan with enable_cascades_optimizer does not support the '{}' step",
+            step.getName());
+
+    /// A LOCAL JOIN must use only co-located data, but Cascades would implement it as a
+    /// gathered, broadcast or shuffle join over non-co-located data (the rule-based planner
+    /// refuses to distribute such joins too).
+    if (const auto * join_step = typeid_cast<const JoinStepLogical *>(&step);
+        join_step && join_step->getJoinOperator().locality == JoinLocality::Local)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "make_distributed_plan with enable_cascades_optimizer does not support LOCAL JOIN");
+
+    /// Defensive: the pass that creates such steps is skipped when Cascades is active.
+    /// An in-order aggregation without explicit input sorting assumes its input arrives
+    /// ordered by the group keys, which exchanges do not guarantee.
+    if (const auto * aggregating_step = typeid_cast<const AggregatingStep *>(&step);
+        aggregating_step && aggregating_step->inOrder() && !aggregating_step->explicitSortingRequired())
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "make_distributed_plan with enable_cascades_optimizer does not support in-order aggregation");
+
+    /// Defensive, same as above. A non-Full sorting step (FinishSorting, MergingSorted)
+    /// requires ordered input, which Cascades does not model, and no rule implements it.
+    if (const auto * sorting_step = typeid_cast<const SortingStep *>(&step);
+        sorting_step && sorting_step->getType() != SortingStep::Type::Full)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "make_distributed_plan with enable_cascades_optimizer supports only full sorting steps");
+}
+
+/// Rejects plans with steps the Cascades optimizer cannot distribute correctly.
+void checkCascadesSupported(const QueryPlan::Node & root)
+{
+    std::vector<const QueryPlan::Node *> stack = {&root};
+    while (!stack.empty())
+    {
+        const auto * node = stack.back();
+        stack.pop_back();
+
+        checkStepSupportedByCascades(*node->step);
 
         for (const auto * child : node->children)
             stack.push_back(child);
@@ -902,11 +1019,44 @@ DistributedQueryPlan makeDistributedPlan(QueryPlan::Nodes /*nodes*/, QueryPlan::
                 }
                 else
                 {
-                    /// Check that child plan has the same list of shards
-                    if (frame.list_of_shards.size() != current_list_of_shards.size())
+                    /// Reconcile shard counts: when one child has 1 shard and the
+                    /// other has N, replicate the single-shard task to all N shards.
+                    /// This handles ReplicatedRead (data available on every node) and
+                    /// single-node subplans feeding into multi-node broadcast joins.
+                    /// A single-shard leaf task (it carries `bucket_description`) reads the same data
+                    /// on every node, so drop its routing parameters: the read ignores them, and they
+                    /// would collide with the per-shard values of the other child in the merge below.
+                    /// A single-destination exchange task keeps its parameters because its receive
+                    /// step reads `bucket_id`.
+                    auto replicate_single_task = [](DistributedQueryTask single_task, const auto & shards)
+                    {
+                        if (single_task.parameters.parameters.contains("bucket_description"))
+                        {
+                            single_task.parameters.parameters.erase("bucket_id");
+                            single_task.parameters.parameters.erase("total_buckets");
+                            single_task.parameters.parameters.erase("bucket_description");
+                        }
+                        std::unordered_map<String, DistributedQueryTask> replicated;
+                        for (const auto & [shard_id, _] : shards)
+                            replicated[shard_id] = single_task;
+                        return replicated;
+                    };
+                    if (frame.list_of_shards.size() == 1 && current_list_of_shards.size() > 1)
+                    {
+                        frame.list_of_shards = replicate_single_task(
+                            std::move(frame.list_of_shards.begin()->second), current_list_of_shards);
+                    }
+                    else if (current_list_of_shards.size() == 1 && frame.list_of_shards.size() > 1)
+                    {
+                        current_list_of_shards = replicate_single_task(
+                            std::move(current_list_of_shards.begin()->second), frame.list_of_shards);
+                    }
+                    else if (frame.list_of_shards.size() != current_list_of_shards.size())
+                    {
                         throw Exception(ErrorCodes::LOGICAL_ERROR, "Different list of shards in child plans {} and {}, last child plan: \n{}",
                             frame.list_of_shards.size(), current_list_of_shards.size(),
                             dumpQueryPlanShort(*frame.child_plans.back()));
+                    }
 
                     /// Add parameters and temporary files from the child plan
                     for (auto & [shard, task] : current_list_of_shards)
@@ -914,6 +1064,19 @@ DistributedQueryPlan makeDistributedPlan(QueryPlan::Nodes /*nodes*/, QueryPlan::
                         auto it = frame.list_of_shards.find(shard);
                         if (it == frame.list_of_shards.end())
                             throw Exception(ErrorCodes::LOGICAL_ERROR, "Shard {} is missing in the list of shards", shard);
+
+                        /// The task parameters are one flat map shared by all steps of the fragment,
+                        /// so silently keeping one of two different values could make a step read
+                        /// another step's routing values. No supported plan shape produces a
+                        /// conflict; throw if one ever does.
+                        for (const auto & [key, value] : task.parameters.parameters)
+                        {
+                            auto existing = it->second.parameters.parameters.find(key);
+                            if (existing != it->second.parameters.parameters.end() && existing->second != value)
+                                throw Exception(ErrorCodes::LOGICAL_ERROR,
+                                    "Conflicting task parameter '{}' for shard {} when combining child plans: '{}' vs '{}'",
+                                    key, shard, existing->second.dump(), value.dump());
+                        }
 
                         it->second.parameters.parameters.insert(task.parameters.parameters.begin(), task.parameters.parameters.end());
                         it->second.input_exchange_streams.insert(it->second.input_exchange_streams.end(),
