@@ -2,6 +2,10 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNested.h>
+#include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypeTuple.h>
+#include <DataTypes/DataTypeNullable.h>
+#include <Core/Block.h>
 #include <gtest/gtest.h>
 
 using namespace DB;
@@ -40,4 +44,43 @@ GTEST_TEST(NestedUtils, collect)
 
     ASSERT_EQ(Nested::convertToSubcolumns(source_columns).toString(), columns_with_subcolumns.toString());
     ASSERT_EQ(Nested::collect(source_columns).toString(), columns_with_nested.toString());
+}
+
+/// Extracting a flattened subcolumn from a Nullable(Tuple(...)) parent must preserve nullability
+/// in the RESULT TYPE regardless of the current null map contents. In particular, an EMPTY sample
+/// block (no rows, so no nulls) is used for schema planning (e.g. StorageHive::read); the flattened
+/// subcolumn type must stay Nullable there, matching direct-subcolumn semantics and blocks that do
+/// carry nulls. Regression for PR #109741 (bot review on the #109726/#101272 fix).
+GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlock)
+{
+    DataTypePtr uint_type = std::make_shared<DataTypeUInt32>();
+    DataTypePtr string_type = std::make_shared<DataTypeString>();
+
+    /// Nullable(Tuple(a Tuple(x UInt32, y String), b String))
+    DataTypePtr inner_tuple = std::make_shared<DataTypeTuple>(
+        DataTypes{uint_type, string_type}, Strings{"x", "y"});
+    DataTypePtr outer_tuple = std::make_shared<DataTypeTuple>(
+        DataTypes{inner_tuple, string_type}, Strings{"a", "b"});
+    DataTypePtr nullable_tuple = std::make_shared<DataTypeNullable>(outer_tuple);
+
+    /// Empty block (0 rows) — the schema-planning / sample-block case.
+    Block block;
+    block.insert({nullable_tuple->createColumn(), nullable_tuple, "t"});
+
+    NestedColumnExtractHelper extractor(block, /*case_insentive_=*/false);
+
+    /// Deep flattened subcolumn t.a.x must be Nullable(UInt32), not UInt32.
+    auto col_ax = extractor.extractColumn("t.a.x");
+    ASSERT_TRUE(col_ax.has_value());
+    ASSERT_EQ(col_ax->type->getName(), "Nullable(UInt32)");
+
+    /// Sibling leaf t.a.y must be Nullable(String).
+    auto col_ay = extractor.extractColumn("t.a.y");
+    ASSERT_TRUE(col_ay.has_value());
+    ASSERT_EQ(col_ay->type->getName(), "Nullable(String)");
+
+    /// Top-level leaf t.b must be Nullable(String).
+    auto col_b = extractor.extractColumn("t.b");
+    ASSERT_TRUE(col_b.has_value());
+    ASSERT_EQ(col_b->type->getName(), "Nullable(String)");
 }
