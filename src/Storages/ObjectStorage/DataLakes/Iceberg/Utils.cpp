@@ -20,6 +20,7 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTOrderByElement.h>
 #include <Storages/ColumnsDescription.h>
+#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadataFilesCache.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergTableStateSnapshot.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergWrites.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/StatelessMetadataFileGetter.h>
@@ -42,6 +43,13 @@
 
 #if USE_AVRO
 
+#include <Common/ProfileEvents.h>
+
+namespace ProfileEvents
+{
+    extern const Event IcebergMetadataFilesCacheSkipped;
+}
+
 #include <Processors/Formats/Impl/AvroRowInputFormat.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Utils.h>
 #include <Storages/ObjectStorage/DataLakes/Iceberg/Constant.h>
@@ -55,7 +63,6 @@
 #include <Interpreters/StorageID.h>
 #include <Storages/ObjectStorage/DataLakes/Common/Common.h>
 #include <Storages/ObjectStorage/DataLakes/DataLakeStorageSettings.h>
-#include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadataFilesCache.h>
 #include <Storages/ObjectStorage/StorageObjectStorageSource.h>
 #include <Storages/ObjectStorage/Utils.h>
 
@@ -463,6 +470,59 @@ std::string normalizeUuid(const std::string & uuid)
     return result;
 }
 
+bool cachedLocationMatchesTableRoot(std::string_view cached_location, std::string_view table_namespace, std::string_view table_root)
+{
+    while (table_root.ends_with('/'))
+        table_root.remove_suffix(1);
+    while (table_root.starts_with('/'))
+        table_root.remove_prefix(1);
+    if (table_namespace.empty() && table_root.empty())
+        return true;
+
+    /// Split `cached_location` into an optional authority (bucket/container, possibly in the
+    /// authority-bearing form used by Spark/Azure, e.g. "container@account.blob.core.windows.net")
+    /// and the key path. A location with no scheme is an absolute/relative filesystem-style path,
+    /// as written natively by ClickHouse for namespace-less backends (HDFS/Local).
+    std::string_view authority;
+    std::string_view path = cached_location;
+    if (auto scheme_pos = cached_location.find("://"); scheme_pos != std::string_view::npos)
+    {
+        auto rest = cached_location.substr(scheme_pos + 3);
+        if (auto slash_pos = rest.find('/'); slash_pos != std::string_view::npos)
+        {
+            authority = rest.substr(0, slash_pos);
+            path = rest.substr(slash_pos + 1);
+        }
+        else
+        {
+            authority = rest;
+            path = {};
+        }
+    }
+    while (path.starts_with('/'))
+        path.remove_prefix(1);
+    while (path.ends_with('/'))
+        path.remove_suffix(1);
+
+    if (path != table_root)
+        return false;
+
+    /// Namespace-less backends (HDFS/Local, where `getNamespace()` is always empty) have no
+    /// namespace to validate: `IcebergPathResolver` already accepts authority-bearing locations
+    /// such as `hdfs://namenode:8020/...` or `hdfs://user@nameservice/...` for these backends, so
+    /// requiring an empty authority here would reject valid cached entries and defeat the
+    /// UUID-hint fast path for every namespace-less table.
+    if (table_namespace.empty())
+        return true;
+
+    /// Compare the namespace exactly, not just the trailing path: a suffix-only check would
+    /// accept a same-named key living in a different bucket (e.g. a stale `catalog_uuid_hint`
+    /// colliding with another table's UUID whose `location` is `s3://other-bucket/<same key>`),
+    /// which must be rejected. Authority-bearing forms ("container@account...") are accepted as
+    /// long as the namespace is the leading component before '@'.
+    return authority == table_namespace || authority.starts_with(std::string(table_namespace) + "@");
+}
+
 Poco::JSON::Object::Ptr getMetadataJSONObject(
     const String & metadata_file_path,
     ObjectStoragePtr object_storage,
@@ -470,7 +530,8 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
     const ContextPtr & local_context,
     LoggerPtr log,
     CompressionMethod compression_method,
-    const std::optional<String> & table_uuid)
+    const std::optional<String> & table_uuid,
+    String & raw_json_out)
 {
     auto create_fn = [&]()
     {
@@ -499,11 +560,30 @@ Poco::JSON::Object::Ptr getMetadataJSONObject(
         metadata_json_str = metadata_cache->getOrSetTableMetadata(
             IcebergMetadataFilesCache::getKey(*table_uuid, metadata_file_path), create_fn);
     else
+    {
+        if (metadata_cache)
+            ProfileEvents::increment(ProfileEvents::IcebergMetadataFilesCacheSkipped);
         metadata_json_str = create_fn();
+    }
+
+    raw_json_out = std::move(metadata_json_str);
 
     Poco::JSON::Parser parser; /// For some reason base/base/JSON.h can not parse this json file
-    Poco::Dynamic::Var json = parser.parse(metadata_json_str);
+    Poco::Dynamic::Var json = parser.parse(raw_json_out);
     return json.extract<Poco::JSON::Object::Ptr>();
+}
+
+Poco::JSON::Object::Ptr getMetadataJSONObject(
+    const String & metadata_file_path,
+    ObjectStoragePtr object_storage,
+    IcebergMetadataFilesCachePtr metadata_cache,
+    const ContextPtr & local_context,
+    LoggerPtr log,
+    CompressionMethod compression_method,
+    const std::optional<String> & table_uuid)
+{
+    String raw_json;
+    return getMetadataJSONObject(metadata_file_path, object_storage, metadata_cache, local_context, log, compression_method, table_uuid, raw_json);
 }
 
 /// Returns type and required
