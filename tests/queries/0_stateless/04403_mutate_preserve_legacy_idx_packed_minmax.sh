@@ -81,8 +81,10 @@ PART_DIR=$(find "${DATA_PATH}detached" -maxdepth 1 -type d -name 'all_*' | head 
 chmod u+w "${PART_DIR}/skp_idx.packed"
 # Rewrite the packed footer, renaming skp_idx_mm_v.idx2 -> skp_idx_mm_v.idx.
 # The footer is: version(1B) num_files(u64) then per file [varint name_len, name,
-# u64 offset, u64 size], followed by the concatenated data region. Renaming one
-# member shrinks its name by 1 byte, so every offset must be recomputed.
+# u64 offset, u64 size, and in v1+ u64 uncompressed_size], followed by the
+# concatenated data region. Renaming one member shrinks its name by 1 byte, so
+# every offset must be recomputed. The extra per-entry fields (v1 adds
+# uncompressed_size) are carried through unchanged.
 python3 - "${PART_DIR}/skp_idx.packed" 'skp_idx_mm_v.idx2' 'skp_idx_mm_v.idx' <<'PY'
 import sys, struct
 path, rename_from, rename_to = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -103,23 +105,31 @@ def wvar(n):
     return bytes(out)
 off = 0
 ver = d[off]; off += 1
+# v0: [offset, size]; v1+: [offset, size, uncompressed_size].
+num_u64 = 3 if ver >= 1 else 2
 (num,) = struct.unpack_from('<Q', d, off); off += 8
 entries = []
 for _ in range(num):
     ln, off = rvar(d, off); name = d[off:off+ln].decode(); off += ln
     (o2,) = struct.unpack_from('<Q', d, off); off += 8
     (sz,) = struct.unpack_from('<Q', d, off); off += 8
-    entries.append((name, o2, sz))
-members = {name: d[o:o+sz] for name, o, sz in entries}
-renamed = [(rename_to if n == rename_from else n, sz) for n, _, sz in entries]
-footer = 1 + 8 + sum(len(wvar(len(n))) + len(n) + 16 for n, _ in renamed)
+    extra = []
+    for _ in range(num_u64 - 2):
+        (e,) = struct.unpack_from('<Q', d, off); off += 8
+        extra.append(e)
+    entries.append((name, o2, sz, extra))
+members = {name: d[o:o+sz] for name, o, sz, _ in entries}
+renamed = [(rename_to if n == rename_from else n, sz, extra) for n, _, sz, extra in entries]
+footer = 1 + 8 + sum(len(wvar(len(n))) + len(n) + 8 * num_u64 for n, _, _ in renamed)
 out = bytearray(); out.append(ver); out += struct.pack('<Q', len(renamed))
 cur = footer
-for n, sz in renamed:
+for n, sz, extra in renamed:
     out += wvar(len(n)); out += n.encode()
     out += struct.pack('<Q', cur); out += struct.pack('<Q', sz)
+    for e in extra:
+        out += struct.pack('<Q', e)
     cur += sz
-for (orig, _, _), (n, _) in zip(entries, renamed):
+for (orig, _, _, _), (n, _, _) in zip(entries, renamed):
     out += members[orig]
 open(path, 'wb').write(out)
 PY
