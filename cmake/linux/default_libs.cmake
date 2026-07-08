@@ -29,7 +29,10 @@ if (OS_ANDROID)
     # pthread and rt are included in libc
     set (DEFAULT_LIBS "${DEFAULT_LIBS} -lc -lm -ldl")
 elseif (USE_MUSL)
-    set (DEFAULT_LIBS "${DEFAULT_LIBS} -static -lc")
+    # musl itself is linked in cmake/musl.cmake. -nostartfiles: don't use glibc's crt*.o
+    # from the sysroot; musl's own are added per executable (MUSL_CRT_OBJECTS).
+    # -static / -static-pie is added to CMAKE_EXE_LINKER_FLAGS in the main CMakeLists.
+    set (DEFAULT_LIBS "${DEFAULT_LIBS} -nostartfiles")
 else ()
     set (DEFAULT_LIBS "${DEFAULT_LIBS} -lc -lm -lrt -lpthread -ldl")
 endif ()
@@ -40,10 +43,26 @@ set(CMAKE_CXX_STANDARD_LIBRARIES ${DEFAULT_LIBS})
 set(CMAKE_C_STANDARD_LIBRARIES ${DEFAULT_LIBS})
 
 add_library(Threads::Threads INTERFACE IMPORTED)
-set_target_properties(Threads::Threads PROPERTIES INTERFACE_LINK_LIBRARIES pthread)
+if (USE_MUSL)
+    # Sanitizer builds link the copy of musl with the intercepted functions
+    # renamed to __real_* (see contrib/compiler-rt-cmake).
+    if (SANITIZE)
+        set (MUSL_LIBC_TARGET musl_intercepted)
+    else ()
+        set (MUSL_LIBC_TARGET musl)
+    endif ()
+    # musl provides pthread in libc.
+    set_target_properties(Threads::Threads PROPERTIES INTERFACE_LINK_LIBRARIES ${MUSL_LIBC_TARGET})
+else ()
+    set_target_properties(Threads::Threads PROPERTIES INTERFACE_LINK_LIBRARIES pthread)
+endif ()
 
 include (cmake/unwind.cmake)
 include (cmake/cxx.cmake)
+
+if (USE_MUSL)
+    include (cmake/musl.cmake)
+endif()
 
 if (NOT OS_ANDROID)
     if (NOT USE_MUSL)

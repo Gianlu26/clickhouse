@@ -38,14 +38,11 @@ TRAP(ecvt)
 TRAP(encrypt)
 TRAP(endfsent)
 TRAP(endgrent)
-TRAP(endhostent)
 TRAP(endnetent)
 TRAP(endnetgrent)
-TRAP(endprotoent)
 TRAP(endpwent)
 TRAP(endservent)
 TRAP(endutent)
-TRAP(endutxent)
 TRAP(erand48)
 TRAP(error_at_line)
 ///TRAP(exit)
@@ -121,7 +118,7 @@ TRAP(mblen)
 TRAP(mbrlen)
 TRAP(mbrtowc)
 TRAP(mbsnrtowcs)
-TRAP(mbsrtowcs)
+//TRAP(mbsrtowcs) // Used by musl libc getaddrinfo()
 //TRAP(mbtowc) // Used by Standard C++ library
 TRAP(mcheck)
 TRAP(mprobe)
@@ -142,17 +139,14 @@ TRAP(seed48)
 //TRAP(setenv)
 TRAP(setfsent)
 TRAP(setgrent)
-TRAP(sethostent)
 TRAP(sethostid)
 TRAP(setkey)
 //TRAP(setlocale) // Used by replxx at startup
 TRAP(setnetent)
 TRAP(setnetgrent)
-TRAP(setprotoent)
 TRAP(setpwent)
 TRAP(setservent)
 TRAP(setutent)
-TRAP(setutxent)
 TRAP(siginterrupt)
 TRAP(sigpause)
 //TRAP(sigprocmask)
@@ -200,7 +194,12 @@ TRAP(lgamma)
 TRAP(lgammaf)
 TRAP(lgammal)
 TRAP(nftw)
+#ifndef USE_MUSL
+/// In a static musl link this trap wins over musl's own definition and is then reached from
+/// inside libc itself: musl's strptime calls nl_langinfo for locale-dependent formats.
+/// musl's implementation returns pointers to constant strings, so it is not harmful there.
 TRAP(nl_langinfo)
+#endif
 TRAP(putc_unlocked)
 /** In  the current POSIX.1 specification (POSIX.1-2008), readdir() is not required to be thread-safe.  However, in modern
   * implementations (including the glibc implementation), concurrent calls to readdir() that specify different directory streams
@@ -253,7 +252,6 @@ TRAP(mq_timedreceive)
 
 /// These functions are also unused by ClickHouse.
 TRAP(wordexp)
-TRAP(wordfree)
 
 /// C11 threading primitives are not supported by ThreadSanitizer.
 /// Also we should avoid using them for compatibility with old libc.
@@ -289,6 +287,13 @@ TRAP(tss_delete)
 #ifndef USE_MUSL
 /// These produce duplicate symbol errors when statically linking with musl.
 /// Maybe we can remove them from the musl fork.
+TRAP(endhostent)
+TRAP(endprotoent)
+TRAP(endutxent)
+TRAP(sethostent)
+TRAP(setprotoent)
+TRAP(setutxent)
+TRAP(wordfree)
 TRAP(getopt)
 TRAP(putenv)
 TRAP(setlogmask)

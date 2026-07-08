@@ -402,8 +402,11 @@ target_compile_definitions(llvm-min-tblgen PRIVATE ${LLVM_COMPILE_DEFINITIONS})
 # musl has these in libc, so no separate libraries needed
 if (UNIX AND NOT APPLE AND NOT USE_MUSL)
     target_link_libraries(llvm-min-tblgen PRIVATE pthread dl)
-elseif (UNIX AND NOT APPLE)
-    target_link_libraries(llvm-min-tblgen PRIVATE pthread)
+endif()
+
+# musl: executables need explicit CRT objects because of -nostartfiles.
+if (USE_MUSL)
+    target_sources(llvm-min-tblgen PRIVATE ${MUSL_CRT_OBJECTS})
 endif()
 
 #
@@ -550,8 +553,11 @@ target_compile_definitions(llvm-tblgen PRIVATE ${LLVM_COMPILE_DEFINITIONS})
 # musl has these in libc, so no separate libraries needed
 if (UNIX AND NOT APPLE AND NOT USE_MUSL)
     target_link_libraries(llvm-tblgen PRIVATE pthread dl)
-elseif (UNIX AND NOT APPLE)
-    target_link_libraries(llvm-tblgen PRIVATE pthread)
+endif()
+
+# musl: executables need explicit CRT objects because of -nostartfiles.
+if (USE_MUSL)
+    target_sources(llvm-tblgen PRIVATE ${MUSL_CRT_OBJECTS})
 endif()
 
 # End of native tablegen build block

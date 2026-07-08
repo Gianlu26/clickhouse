@@ -49,6 +49,11 @@ disable_dummy_launchers_if_needed()
 
 # We need to add OpenSSL first so that all our projects use our own version instead of the system one.
 add_contrib (openssl-cmake openssl)  # Needed for delta-lake
+
+if (USE_MUSL)
+    add_contrib (musl-cmake musl)
+    add_contrib (libucontext-cmake libucontext)
+endif()
 add_contrib (abseil-cpp-cmake abseil-cpp)
 add_contrib (zlib-ng-cmake zlib-ng)
 add_contrib (google-protobuf-cmake google-protobuf)
