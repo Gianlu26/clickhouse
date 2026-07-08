@@ -68,8 +68,8 @@ void memoryGuardRemove(void *addr, size_t len)
 
 bool memoryGuardRemoveNoThrow(void *addr, size_t len) noexcept
 {
-    const char * syscall_name;
-    int ret;
+    const char * syscall_name = nullptr;
+    int ret = 0;
 #ifdef OS_LINUX
     if (supports_guard_pages)
     {
@@ -99,6 +99,7 @@ bool memoryGuardRemoveNoThrow(void *addr, size_t len) noexcept
     }
     catch (...) // NOLINT(bugprone-empty-catch)
     {
+        /// Ok: the failure was already logged above; swallow to preserve the noexcept contract.
     }
     return false;
 }
