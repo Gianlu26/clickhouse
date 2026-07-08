@@ -1992,7 +1992,8 @@ void ClientBase::processInsertQuery(String query, ASTPtr parsed_query)
         const auto & settings = client_context->getSettingsRef();
         if (settings[Setting::throw_if_no_data_to_insert])
             throw Exception(ErrorCodes::NO_DATA_TO_INSERT, "No data to insert");
-        return;
+        if (!parsed_insert_query.returning_select)
+            return;
     }
 
     if (isEmbeeddedClient() && parsed_insert_query.infile)
@@ -2031,7 +2032,15 @@ void ClientBase::processInsertQuery(String query, ASTPtr parsed_query)
             setInsertionTable(parsed_insert_query);
 
             sendData(sample, columns_description, parsed_query);
-            receiveEndOfQueryForInsert();
+
+            if (parsed_insert_query.returning_select)
+            {
+                const Settings & settings = client_context->getSettingsRef();
+                const Int32 signals_before_stop = settings[Setting::partial_result_on_first_cancel] ? 2 : 1;
+                receiveResult(parsed_query, signals_before_stop, settings[Setting::partial_result_on_first_cancel]);
+            }
+            else
+                receiveEndOfQueryForInsert();
         }
     }
     catch (...)
@@ -2208,6 +2217,12 @@ void ClientBase::sendData(Block & sample, const ColumnsDescription & columns_des
     else if (!is_interactive)
     {
         sendDataFromStdin(sample, columns_description_for_query, parsed_query);
+    }
+    else if (parsed_insert_query->returning_select)
+    {
+        /// For `INSERT ... RETURNING` with no inline/INFILE/stdin data and `throw_if_no_data_to_insert = 0`,
+        /// still send the empty insert-data terminator so the server can run the RETURNING subquery.
+        connection->sendData({}, "", false);
     }
     else
         throw Exception(ErrorCodes::NO_DATA_TO_INSERT, "No data to insert");
