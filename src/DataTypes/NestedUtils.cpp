@@ -650,7 +650,10 @@ std::optional<ColumnWithTypeAndName> NestedColumnExtractHelper::extractColumn(co
 
     if (!nested_tables.contains(nested_names.first))
     {
-        ColumnsWithTypeAndName columns = {block.getByName(nested_names.first, case_insentive)};
+        /// Nested::flatten only descends into a plain Tuple, so a Nullable(Tuple(...)) parent
+        /// (e.g. from the Arrow reader) would drop the subcolumn and yield defaults. Unwrap to
+        /// Tuple(Nullable(...)) first, propagating the struct null map to each element.
+        ColumnsWithTypeAndName columns = {Nested::unwrapNullableTuple(block.getByName(nested_names.first, case_insentive))};
         nested_tables[nested_names.first] = std::make_shared<Block>(Nested::flatten(columns));
     }
 
@@ -687,7 +690,7 @@ std::optional<ColumnWithTypeAndName> NestedColumnExtractHelper::extractColumn(
         return {};
     }
 
-    ColumnsWithTypeAndName columns = {nested_table->getByName(new_column_name_prefix, case_insentive)};
+    ColumnsWithTypeAndName columns = {Nested::unwrapNullableTuple(nested_table->getByName(new_column_name_prefix, case_insentive))};
     Block sub_block(columns);
     nested_tables[new_column_name_prefix] = std::make_shared<Block>(Nested::flatten(sub_block));
     return extractColumn(original_column_name, new_column_name_prefix, nested_names.second);
