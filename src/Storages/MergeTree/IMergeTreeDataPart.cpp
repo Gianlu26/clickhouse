@@ -2843,7 +2843,12 @@ bool IMergeTreeDataPart::isSkipIndexInPackedArchive(const IMergeTreeIndex & skip
     if (!disk_storage)
         return false;
     const String file_name = skip_index.getFileName();
-    for (const auto & substream : skip_index.getSubstreams())
+    /// Probe the substreams actually present in this part via getDeserializedFormat(), not the
+    /// writer's current getSubstreams(): for an index whose on-disk format changed (e.g. minmax
+    /// stores ".idx2" now but upgraded parts still carry the legacy ".idx"), getSubstreams()
+    /// reports only the current extension, so a legacy member inside skp_idx.packed would be
+    /// invisible here and the archive would be silently mishandled during mutation.
+    for (const auto & substream : skip_index.getDeserializedFormat(checksums, file_name, &getDataPartStorage()).substreams)
         if (disk_storage->isFileInPackedSkipIndicesArchive(file_name + substream.suffix + substream.extension))
             return true;
     return false;

@@ -1025,12 +1025,21 @@ static NameSet collectFilesToSkip(
 
     auto skip_index = [&files_to_skip, &mrk_extension, &source_part](const MergeTreeIndexPtr & index)
     {
+        /// Enumerate the substreams actually present in the SOURCE part via
+        /// getDeserializedFormat(source_part->checksums, ...) rather than the writer's current
+        /// getSubstreams(): for indices whose on-disk format changed (e.g. minmax stores ".idx2"
+        /// now but old parts have ".idx"), getSubstreams() reports only the current extension, so
+        /// a surviving legacy substream on an upgraded part would neither be skipped here nor
+        /// removed later -- it would be hardlinked into the new part and leak dead next to the
+        /// freshly written substream.
+        ///
         /// The substream may live on disk under either its logical name (skp_idx_<name>) or a
         /// hash of it when replace_long_file_name_to_hash kicks in for long / case-insensitive
         /// names. Resolve the actual stored name against source checksums so the hardlink loop
         /// really skips both shapes; otherwise the old per-file substream survives in the new
         /// part without a matching checksum entry and CHECK TABLE fails.
-        for (const auto & index_substream : index->getSubstreams())
+        for (const auto & index_substream : index->getDeserializedFormat(
+                 source_part->checksums, index->getFileName(), &source_part->getDataPartStorage()).substreams)
         {
             const String stream_name = index->getFileName() + index_substream.suffix;
             const String logical_data = stream_name + index_substream.extension;
@@ -2136,15 +2145,40 @@ private:
             }
             else
             {
-                auto prefix = getIndexFileName(idx.name, idx.escape_filenames);
-                auto it = ctx->source_part->checksums.files.upper_bound(prefix);
-                while (it != ctx->source_part->checksums.files.end())
+                /// Hardlink the source part's index files and carry their checksums into the
+                /// new part's checksums explicitly: these files are hardlinked, not rewritten
+                /// by the writer, and finalizePart only assembles writer output plus
+                /// projections. Without this the preserved skp_idx_* files are missing from
+                /// checksums.txt and CHECK TABLE fails with UNEXPECTED_FILE_IN_DATA_PART.
+                ///
+                /// Enumerate the substreams that actually exist in the SOURCE part via
+                /// getDeserializedFormat(source_part->checksums, ...) rather than the writer's
+                /// current getSubstreams(): for indices whose on-disk format changed
+                /// (e.g. minmax stores ".idx2" now but old parts have ".idx"), getSubstreams()
+                /// reports only the current extension, so an upgraded legacy part would keep
+                /// its mark file but lose the index data file during the full rewrite.
+                /// getDeserializedFormat probes the source checksums and returns the exact
+                /// extensions present. getStreamNameOrHash then resolves each stream's real
+                /// filename, covering replace_long_file_name_to_hash (long / case-insensitive
+                /// names hashed via sipHash128String) which a raw prefix scan would miss.
+                auto carry = [&](const String & stream_name, const String & extension)
                 {
-                    if (!startsWith(it->first, prefix))
-                        break;
+                    auto actual = IMergeTreeDataPart::getStreamNameOrHash(stream_name, extension, ctx->source_part->checksums);
+                    if (!actual)
+                        return;
+                    const String file_name = *actual + extension;
+                    entries_to_hardlink.insert(file_name);
+                    ctx->all_gathered_data.checksums.addFile(file_name, ctx->source_part->checksums.files.at(file_name));
+                };
 
-                    entries_to_hardlink.insert(it->first);
-                    ++it;
+                auto index_format = index_ptr->getDeserializedFormat(
+                    ctx->source_part->checksums, index_ptr->getFileName(), &ctx->source_part->getDataPartStorage());
+
+                for (const auto & substream : index_format.substreams)
+                {
+                    const String stream_name = index_ptr->getFileName() + substream.suffix;
+                    carry(stream_name, substream.extension);
+                    carry(stream_name, ctx->mrk_extension);
                 }
             }
         }
@@ -2545,7 +2579,13 @@ private:
         /// at a file that doesn't exist in the new part.
         auto remove_per_substream_checksums = [&](const MergeTreeIndexPtr & index)
         {
-            for (const auto & index_substream : index->getSubstreams())
+            /// Enumerate substreams present in the SOURCE part (getDeserializedFormat) rather than
+            /// the writer's current getSubstreams(): a surviving legacy ".idx" minmax member on an
+            /// upgraded part is invisible to getSubstreams() (reports only ".idx2"), so its stale
+            /// per-file checksum entry would not be stripped and would point at a nonexistent file
+            /// in the new part.
+            for (const auto & index_substream : index->getDeserializedFormat(
+                     ctx->source_part->checksums, index->getFileName(), &ctx->source_part->getDataPartStorage()).substreams)
             {
                 String stream_name = index->getFileName() + index_substream.suffix;
 
@@ -3170,7 +3210,12 @@ void updateIndicesToRecalculateAndDrop(std::shared_ptr<MutationContext> & ctx)
 
                 auto index_ptr = index_factory.get(metadata_snapshot, index, *ctx->data->getSettings());
                 const String file_name = index_ptr->getFileName();
-                for (const auto & sub : index_ptr->getSubstreams())
+                /// Probe substreams present in the source part (getDeserializedFormat), not the
+                /// writer's current getSubstreams(): a surviving legacy ".idx" minmax member is
+                /// invisible to getSubstreams() (reports only ".idx2"), so it would not be
+                /// pre-loaded into the rebuilt archive and the index would be silently lost.
+                for (const auto & sub : index_ptr->getDeserializedFormat(
+                         source_part->checksums, file_name, &source_part->getDataPartStorage()).substreams)
                 {
                     const String data = file_name + sub.suffix + sub.extension;
                     if (source_disk_storage->isFileInPackedSkipIndicesArchive(data))
