@@ -16,6 +16,7 @@
 #include <Common/Exception.h>
 #include <Common/CurrentThread.h>
 #include <Common/QueryScope.h>
+#include <Common/quoteString.h>
 #include <Common/config_version.h>
 #include <Common/randomSeed.h>
 #include <Common/setThreadName.h>
@@ -183,10 +184,21 @@ void PostgreSQLHandler::run()
         if (!startup())
             return;
 
+        /// ReadyForQuery marks the backend idle and ready for a new query. It is
+        /// emitted only at explicit protocol boundaries — here after startup, then
+        /// after a simple query and on Sync (see below) — never speculatively at
+        /// the top of every idle iteration. That guarantees exactly one
+        /// ReadyForQuery per boundary, including exactly one per Sync even for a
+        /// bare standalone Sync issued while the backend is already idle.
+        need_ready_for_query = true;
+
         while (tcp_server.isOpen())
         {
-            if (!is_query_in_progress)
+            if (need_ready_for_query)
+            {
                 message_transport->send(PostgreSQLProtocol::Messaging::ReadyForQuery(), true);
+                need_ready_for_query = false;
+            }
 
             constexpr size_t connection_check_timeout = 1; // 1 second
             while (!in->poll(1000000 * connection_check_timeout))
@@ -195,22 +207,41 @@ void PostgreSQLHandler::run()
             PostgreSQLProtocol::Messaging::FrontMessageType message_type = message_transport->receiveMessageType();
             if (!tcp_server.isOpen())
                 return;
+
+            /// After an extended-query error the PostgreSQL protocol requires the
+            /// backend to discard every message until the next Sync, then answer
+            /// with ReadyForQuery. Terminate is still honoured so the client can
+            /// close the connection; everything else (including the message body)
+            /// is dropped without being processed.
+            if (ignore_until_sync
+                && message_type != PostgreSQLProtocol::Messaging::FrontMessageType::SYNC
+                && message_type != PostgreSQLProtocol::Messaging::FrontMessageType::TERMINATE)
+            {
+                message_transport->dropMessage();
+                continue;
+            }
+
             switch (message_type)
             {
                 case PostgreSQLProtocol::Messaging::FrontMessageType::QUERY:
+                    /// Simple-query protocol: a single Query is a complete cycle, so
+                    /// it is its own boundary — arm ReadyForQuery for the next
+                    /// iteration.
                     processQuery();
+                    need_ready_for_query = true;
                     message_transport->flush();
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::TERMINATE:
                     LOG_DEBUG(log, "Client closed the connection");
                     return;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::PARSE:
-                    is_query_in_progress = true;
+                    /// Extended-query messages (Parse/Bind/Execute/Describe/Close)
+                    /// are NOT boundaries: no ReadyForQuery until the series ends at
+                    /// Sync, so they never arm the flag.
                     processParseQuery();
                     message_transport->flush();
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::BIND:
-                    is_query_in_progress = true;
                     processBindQuery();
                     message_transport->flush();
                     break;
@@ -219,12 +250,18 @@ void PostgreSQLHandler::run()
                     message_transport->flush();
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::SYNC:
-                    is_query_in_progress = false;
+                    /// Sync ends the current extended-query cycle and clears any
+                    /// pending error state. It is a boundary: arm exactly one
+                    /// ReadyForQuery, whether or not any extended-query messages
+                    /// preceded it (a bare standalone Sync also gets exactly one).
+                    ignore_until_sync = false;
                     processSyncQuery();
+                    need_ready_for_query = true;
                     message_transport->flush();
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::DESCRIBE:
                     processDescribeQuery();
+                    message_transport->flush();
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::FLUSH:
                     message_transport->send(
@@ -235,6 +272,10 @@ void PostgreSQLHandler::run()
                         true);
                     LOG_ERROR(log, "Client tried to access via extended query protocol");
                     message_transport->dropMessage();
+                    /// This is an extended-query error: discard everything until
+                    /// the next Sync so a pipeline like `Parse; Bind; FLUSH;
+                    /// Execute; Sync` does not run the Execute after the error.
+                    ignore_until_sync = true;
                     break;
                 case PostgreSQLProtocol::Messaging::FrontMessageType::CLOSE:
                     processCloseQuery();
@@ -249,6 +290,10 @@ void PostgreSQLHandler::run()
                         true);
                     LOG_ERROR(log, "Command is not supported. Command code {:d}", static_cast<Int32>(message_type));
                     message_transport->dropMessage();
+                    /// Treat an unsupported message as an extended-query error and
+                    /// discard until the next Sync, so a following Execute in the
+                    /// same pipeline is not run after this ErrorResponse.
+                    ignore_until_sync = true;
             }
         }
     }
@@ -455,13 +500,15 @@ bool PostgreSQLHandler::processCopyQuery(const String & query)
         if (!copy_query->column_names.empty())
         {
             for (const auto & column_name : copy_query->column_names)
-                columns_to_insert += fmt::format("{}, ", column_name);
+                columns_to_insert += fmt::format("{}, ", backQuoteIfNeed(column_name));
             columns_to_insert.pop_back();
             columns_to_insert.pop_back();
             columns_to_insert = "(" + columns_to_insert + ")";
         }
 
-        auto [ast, io] = executeQuery(fmt::format("INSERT INTO `{}` {} FROM INFILE 'psql_copy'", copy_query->table_name, columns_to_insert), query_context, {}, QueryProcessingStage::Enum::Complete);
+        /// Quote the identifiers: the table and column names come straight from
+        /// the client and would otherwise be spliced into the INSERT verbatim.
+        auto [ast, io] = executeQuery(fmt::format("INSERT INTO {} {} FROM INFILE 'psql_copy'", backQuoteIfNeed(copy_query->table_name), columns_to_insert), query_context, {}, QueryProcessingStage::Enum::Complete);
         chassert(io.pipeline.pushing());
         auto executor = std::make_unique<PushingPipelineExecutor>(io.pipeline);
 
@@ -552,12 +599,15 @@ bool PostgreSQLHandler::processCopyQuery(const String & query)
         {
             columns_to_select.clear();
             for (const auto & column_name : copy_query->column_names)
-                columns_to_select += fmt::format("{}, ", column_name);
+                columns_to_select += fmt::format("{}, ", backQuoteIfNeed(column_name));
             columns_to_select.pop_back();
             columns_to_select.pop_back();
         }
 
-        auto select_query = fmt::format("SELECT {} FROM {};", columns_to_select, copy_query->table_name);
+        /// Quote the identifiers: the column and table names come straight from
+        /// the client and would otherwise be spliced into the SELECT verbatim,
+        /// e.g. a table name like `t UNION ALL SELECT ...` would inject SQL.
+        auto select_query = fmt::format("SELECT {} FROM {};", columns_to_select, backQuoteIfNeed(copy_query->table_name));
         auto [ast, io] = executeQuery(select_query, query_context, {}, QueryProcessingStage::Enum::Complete);
         chassert(io.pipeline.pulling());
         message_transport->send(PostgreSQLProtocol::Messaging::CopyOutResponse(static_cast<Int32>(io.pipeline.getHeader().columns())));
@@ -784,6 +834,7 @@ void PostgreSQLHandler::processParseQuery()
         auto statement = make_intrusive<ASTPreparedStatement>();
         statement->function_name = query->function_name;
         statement->function_body = query->sql_query;
+        statement->parameter_types = query->parameter_types;
         prepared_statements_manager.addStatement(statement.get());
         message_transport->send(PostgreSQLProtocol::Messaging::ParseQueryComplete(), true);
     }
@@ -793,7 +844,11 @@ void PostgreSQLHandler::processParseQuery()
             PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse(
                 PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse::ERROR, "2F000", "Query execution failed.\n" + e.displayText()),
             true);
-        throw;
+        /// Per the PostgreSQL protocol, an extended-query error is followed by
+        /// discarding messages until Sync and then ReadyForQuery. Do not rethrow:
+        /// that reaches the top-level catch and drops the connection, so the
+        /// client never sees ReadyForQuery.
+        ignore_until_sync = true;
     }
 }
 
@@ -813,7 +868,10 @@ void PostgreSQLHandler::processBindQuery()
             PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse(
                 PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse::ERROR, "2F000", "Query execution failed.\n" + e.displayText()),
             true);
-        throw;
+        /// Discard messages until Sync and keep the connection alive (see
+        /// processParseQuery). Rejecting a bad Bind value must not drop the
+        /// connection, otherwise the client never receives this ErrorResponse.
+        ignore_until_sync = true;
     }
 }
 
@@ -823,6 +881,16 @@ void PostgreSQLHandler::processDescribeQuery()
     {
         std::unique_ptr<PostgreSQLProtocol::Messaging::DescribeQuery> query =
             message_transport->receive<PostgreSQLProtocol::Messaging::DescribeQuery>();
+
+        /// Consume the Describe and reply with nothing here. In this wire
+        /// implementation the row layout is not known until the query runs, and
+        /// the RowDescription is emitted at Execute time by PostgreSQLOutputFormat.
+        /// Standard clients pipeline Describe with Bind/Execute/Sync in one flush
+        /// and read all responses together, so the RowDescription from Execute
+        /// satisfies the Describe. Failing the Describe instead would abort the
+        /// whole extended-query cycle (skip-until-Sync drops the following
+        /// Execute), breaking the common prepared-statement path such as psycopg
+        /// execute(..., prepare=True).
     }
     catch (const Exception & e)
     {
@@ -830,7 +898,9 @@ void PostgreSQLHandler::processDescribeQuery()
             PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse(
                 PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse::ERROR, "2F000", "Query execution failed.\n" + e.displayText()),
             true);
-        throw;
+        /// Discard messages until Sync and keep the connection alive (see
+        /// processParseQuery).
+        ignore_until_sync = true;
     }
 }
 
@@ -877,7 +947,9 @@ void PostgreSQLHandler::processExecuteQuery()
             PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse(
                 PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse::ERROR, "2F000", "Query execution failed.\n" + e.displayText()),
             true);
-        throw;
+        /// Discard messages until Sync and keep the connection alive (see
+        /// processParseQuery).
+        ignore_until_sync = true;
     }
 }
 
@@ -893,13 +965,11 @@ void PostgreSQLHandler::processCloseQuery()
         /// otherwise a later Bind/Execute on the same statement would fail.
         if (query->close_target == 'S')
         {
-            /// If the bind currently references the statement being deallocated,
-            /// the bind becomes stale and must be dropped. Closing a *different*
-            /// statement must not touch unrelated bind state — otherwise
-            /// `Parse s1; Parse s2; Bind(s1); Close('S', 's2'); Execute` would
-            /// fail with `Execute without prior Bind`.
-            if (prepared_statements_manager.bindReferencesStatement(query->function_name))
-                prepared_statements_manager.resetBindQuery();
+            /// Closing a prepared statement must NOT touch the portal: per the
+            /// extended-query protocol the portal owns the statement snapshot it
+            /// captured at `Bind` (see attachBindQuery), so `Parse s; Bind("",s);
+            /// Close('S','s'); Execute("")` still runs the bound statement rather
+            /// than failing with `Execute without prior Bind`.
             /// Per the PostgreSQL wire protocol, `Close` on a non-existent
             /// prepared statement is not an error — it is a silent no-op that
             /// still responds with `CloseComplete`. Using the throwing
@@ -940,7 +1010,9 @@ void PostgreSQLHandler::processCloseQuery()
             PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse(
                 PostgreSQLProtocol::Messaging::ErrorOrNoticeResponse::ERROR, "2F000", "Query execution failed.\n" + e.displayText()),
             true);
-        throw;
+        /// Discard messages until Sync and keep the connection alive (see
+        /// processParseQuery).
+        ignore_until_sync = true;
     }
 }
 

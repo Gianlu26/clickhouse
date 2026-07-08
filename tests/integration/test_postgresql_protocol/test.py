@@ -5,7 +5,11 @@ import decimal
 import logging
 import os
 import random
+import socket
+import struct
+import time
 import uuid
+from contextlib import closing
 from io import StringIO
 
 import psycopg
@@ -360,6 +364,882 @@ def test_prepared_statement(started_cluster):
         cur.execute("EXECUTE select_test(1);")
 
 
+def test_prepared_statement_no_sql_injection(started_cluster):
+    # Bound parameters must be treated as data, never spliced into the SQL text.
+    # A parameter such as "x' UNION ALL SELECT ..." must not be able to break out
+    # of the literal and read another table.
+    node = started_cluster.instances["node"]
+
+    ch = psycopg.connect(
+        host=node.ip_address,
+        port=server_port,
+        user="default",
+        password="123",
+    )
+    cur = ch.cursor()
+    cur.execute("DROP TABLE IF EXISTS inj_users;")
+    cur.execute("DROP TABLE IF EXISTS inj_secret;")
+    cur.execute("CREATE TABLE inj_users (id Int32, name String) ENGINE = Memory;")
+    cur.execute("INSERT INTO inj_users (id, name) VALUES (1, 'alice'), (2, 'bob');")
+    cur.execute("CREATE TABLE inj_secret (sid Int32, secret String) ENGINE = Memory;")
+    cur.execute("INSERT INTO inj_secret (sid, secret) VALUES (99, 'TOP_SECRET');")
+
+    # A parameterized execute already uses the extended Parse/Bind/Execute path
+    # (the bound value travels the wire as data) - that is the path under test.
+    # We do not pass prepare=True: it adds a named, server-side cached statement
+    # whose lifecycle is driven by the client's own prepared-statement cache, and
+    # repeated named prepares on one connection are an unrelated source of
+    # flakiness here. The unnamed parameterized form exercises the same binding.
+
+    # Benign string parameter.
+    cur.execute("SELECT id FROM inj_users WHERE name = %s;", ("bob",))
+    assert cur.fetchall() == [(2,)]
+
+    # Numeric comparison with a (text) parameter still works.
+    cur.execute("SELECT id FROM inj_users WHERE id > %s ORDER BY id;", ("1",))
+    assert cur.fetchall() == [(2,)]
+
+    # Injection attempt: the payload must be bound as a single string literal,
+    # not interpreted as SQL, so the secret table is never read.
+    payload = "x' UNION ALL SELECT secret FROM inj_secret -- "
+    cur.execute("SELECT name FROM inj_users WHERE name = %s;", (payload,))
+    assert cur.fetchall() == []
+
+    # Placeholder inside a block comment: $1 there is not a real placeholder, so
+    # the bound value must not be spliced into the comment. Otherwise a value
+    # beginning with "*/ ... --" closes the comment and what follows becomes
+    # executable SQL ahead of the real placeholder. The body keeps a $1 in a
+    # leading comment and a real $1 in the WHERE; the secret must stay unread
+    # (pre-fix this leaked TOP_SECRET).
+    payload = "*/ SELECT secret FROM inj_secret -- "
+    cur.execute("/* $1 */ SELECT name FROM inj_users WHERE name = %s;", (payload,))
+    assert ("TOP_SECRET",) not in cur.fetchall()
+
+    # A parameter with a single quote must round-trip as data.
+    cur.execute("SELECT %s AS v;", ("O'Brien",))
+    assert cur.fetchall() == [("O'Brien",)]
+
+    cur.execute("DROP TABLE inj_users;")
+    cur.execute("DROP TABLE inj_secret;")
+
+
+def test_bind_binary_format_rejected(started_cluster):
+    # The Bind message carries a format code per parameter (0 = text, 1 = binary).
+    # This handler only understands text and would otherwise literalize a binary
+    # payload as a raw byte string (silent misbinding), so a binary format code
+    # must be rejected up front. Drive the extended Parse/Bind/Execute path with
+    # an explicit binary format code via libpq and assert the server refuses it.
+    node = started_cluster.instances["node"]
+
+    ch = psycopg.connect(
+        host=node.ip_address,
+        port=server_port,
+        user="default",
+        password="123",
+    )
+    pg = ch.pgconn
+
+    # Sanity: the same query with a text format code (0) is accepted.
+    res_text = pg.exec_params(
+        b"SELECT $1::Int32", [b"42"], None, [0], 0
+    )
+    assert res_text.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+        res_text.error_message
+    )
+    assert res_text.get_value(0, 0) == b"42"
+
+    # Binary format code (1) must be rejected, not silently misbound.
+    res_bin = pg.exec_params(
+        b"SELECT $1::Int32", [b"\x00\x00\x00\x2a"], None, [1], 0
+    )
+    assert res_bin.status == psycopg.pq.ExecStatus.FATAL_ERROR
+    assert b"Binary format parameters are not supported" in res_bin.error_message
+
+    ch.close()
+
+
+def test_bind_preserves_declared_parameter_types(started_cluster):
+    # The Parse message declares a type OID per parameter. A declared type must be
+    # preserved (emitted as `accurateCast('<value>', '<type>')`), not coerced to a
+    # String literal, so a typed bind such as `SELECT $1 + 1` or `LIMIT $1` keeps
+    # working, and the declared type's range/width is enforced by ClickHouse's own
+    # parser. Force-quoting every value (the earlier injection fix) broke type
+    # preservation; here we drive libpq's typed exec_params and assert types are
+    # preserved and out-of-range/malformed values for the declared type are
+    # rejected, while injection payloads can never break out of the value position.
+    node = started_cluster.instances["node"]
+
+    ch = psycopg.connect(
+        host=node.ip_address,
+        port=server_port,
+        user="default",
+        password="123",
+    )
+    pg = ch.pgconn
+
+    # int4 OID = 23. `SELECT $1 + 1` must arithmetically add, not concatenate or
+    # error: a String-coerced `'41' + 1` would not yield 42.
+    res_add = pg.exec_params(b"SELECT $1 + 1", [b"41"], [23], [0], 0)
+    assert res_add.status == psycopg.pq.ExecStatus.TUPLES_OK, res_add.error_message
+    assert res_add.get_value(0, 0) == b"42"
+
+    # `LIMIT $1` requires a numeric literal; a quoted string is rejected by
+    # ClickHouse. With type preservation the bound int4 value works as a LIMIT.
+    setup = ch.cursor()
+    setup.execute("DROP TABLE IF EXISTS bind_num_t;")
+    setup.execute("CREATE TABLE bind_num_t (x Int32) ENGINE = Memory;")
+    setup.execute("INSERT INTO bind_num_t VALUES (1), (2), (3), (4), (5);")
+
+    res_limit = pg.exec_params(
+        b"SELECT count() FROM (SELECT x FROM bind_num_t ORDER BY x LIMIT $1)",
+        [b"2"],
+        [23],
+        [0],
+        0,
+    )
+    assert res_limit.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+        res_limit.error_message
+    )
+    assert res_limit.get_value(0, 0) == b"2"
+
+    # An injection payload declared int4 stays quoted inside the cast, so it can
+    # never splice SQL; the value simply fails to parse as the declared type.
+    res_inj = pg.exec_params(
+        b"SELECT $1", [b"1 UNION ALL SELECT 42"], [23], [0], 0
+    )
+    assert res_inj.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    # `1--`, `1+2`, `1-2` declared int4: the sharpest is `1--`. Emitted inside a
+    # quoted cast argument as `x = accurateCast('1--', 'Int32') AND x = 42`, the
+    # trailing predicate is preserved and the `--` cannot start a comment, so the
+    # query errors on the bad value and never leaks rows for every tenant.
+    for payload in (b"1--", b"1+2", b"1-2"):
+        res_bad = pg.exec_params(
+            b"SELECT count() FROM bind_num_t WHERE x = $1 AND x = 42",
+            [payload],
+            [23],
+            [0],
+            0,
+        )
+        assert res_bad.status == psycopg.pq.ExecStatus.FATAL_ERROR, payload
+
+    # Type preservation validates the value against the DECLARED type. An int4
+    # parameter must reject a fractional value: `SELECT $1 + 1` with `3.14` must not
+    # assemble `SELECT 3.14 + 1` (int4 has no fractional part). It is rejected.
+    res_int_frac = pg.exec_params(b"SELECT $1 + 1", [b"3.14"], [23], [0], 0)
+    assert res_int_frac.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    # Range/width is enforced per declared OID, not just lexical shape: values
+    # outside the declared integer type's range are rejected, not emitted as a
+    # larger ClickHouse literal.
+    for oid, payload in (
+        (23, b"2147483648"),           # int4 max + 1
+        (21, b"32768"),                # int2 max + 1
+        (20, b"9223372036854775808"),  # int8 max + 1
+        (26, b"4294967296"),           # oid (UInt32) max + 1
+    ):
+        res_range = pg.exec_params(b"SELECT $1", [payload], [oid], [0], 0)
+        assert res_range.status == psycopg.pq.ExecStatus.FATAL_ERROR, (oid, payload)
+
+    # An in-range value still works and keeps its declared type.
+    res_ok = pg.exec_params(b"SELECT $1", [b"32000"], [21], [0], 0)
+    assert res_ok.status == psycopg.pq.ExecStatus.TUPLES_OK, res_ok.error_message
+    assert res_ok.get_value(0, 0) == b"32000"
+
+    # `oid` (OID 26) is unsigned: a negative value PostgreSQL would reject is
+    # rejected here too, rather than emitted as a bare `-1`.
+    res_oid_neg = pg.exec_params(b"SELECT $1", [b"-1"], [26], [0], 0)
+    assert res_oid_neg.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    # Non-numeric declared OIDs are preserved too, not silently downgraded to a
+    # quoted String literal (which regressed standards-compliant typed binds):
+    #  - bool (OID 16): `NOT $1` must negate a boolean, not error on a string.
+    res_bool = pg.exec_params(b"SELECT NOT $1", [b"true"], [16], [0], 0)
+    assert res_bool.status == psycopg.pq.ExecStatus.TUPLES_OK, res_bool.error_message
+    # Bool renders as `f`/`t` in the PostgreSQL text format (`false`/`0` in some
+    # versions); accept any of them. The point is that it negated a boolean rather
+    # than erroring on a string.
+    assert res_bool.get_value(0, 0) in (b"f", b"false", b"0")
+    res_bool_type = pg.exec_params(b"SELECT toTypeName($1)", [b"true"], [16], [0], 0)
+    assert res_bool_type.get_value(0, 0) == b"Bool", res_bool_type.get_value(0, 0)
+
+    #  - date (OID 1082): preserved as a Date, and an invalid date is rejected.
+    res_date = pg.exec_params(b"SELECT toTypeName($1)", [b"2024-01-15"], [1082], [0], 0)
+    assert res_date.status == psycopg.pq.ExecStatus.TUPLES_OK, res_date.error_message
+    assert res_date.get_value(0, 0).startswith(b"Date"), res_date.get_value(0, 0)
+    res_date_bad = pg.exec_params(b"SELECT $1", [b"not-a-date"], [1082], [0], 0)
+    assert res_date_bad.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    #  - uuid (OID 2950): preserved as a UUID, and an injection payload declared
+    #    uuid stays inside the cast and simply fails to parse.
+    res_uuid = pg.exec_params(
+        b"SELECT toTypeName($1)",
+        [b"61f0c404-5cb3-11e7-907b-a6006ad3dba0"],
+        [2950],
+        [0],
+        0,
+    )
+    assert res_uuid.status == psycopg.pq.ExecStatus.TUPLES_OK, res_uuid.error_message
+    assert res_uuid.get_value(0, 0) == b"UUID", res_uuid.get_value(0, 0)
+    res_uuid_inj = pg.exec_params(b"SELECT $1", [b"x' OR 1=1--"], [2950], [0], 0)
+    assert res_uuid_inj.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    # `numeric` (OID 1700) has no Decimal literal in ClickHouse SQL. A bare `2.11`
+    # would be reparsed as Float64 and lose precision; instead it is validated and
+    # re-serialized as an exact Decimal, so `toTypeName($1)` reports a Decimal and
+    # the exact value round-trips.
+    res_num_type = pg.exec_params(b"SELECT toTypeName($1)", [b"2.11"], [1700], [0], 0)
+    assert res_num_type.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+        res_num_type.error_message
+    )
+    assert res_num_type.get_value(0, 0).startswith(b"Decimal"), (
+        res_num_type.get_value(0, 0)
+    )
+    res_num_val = pg.exec_params(b"SELECT $1", [b"2.11"], [1700], [0], 0)
+    assert res_num_val.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+        res_num_val.error_message
+    )
+    assert res_num_val.get_value(0, 0) == b"2.11", res_num_val.get_value(0, 0)
+
+    # The injection payloads are rejected for a numeric OID too (not only int4):
+    # the numeric branch validates the value as one literal before re-serializing.
+    for payload in (b"1--", b"1+2"):
+        res_num_bad = pg.exec_params(b"SELECT $1", [payload], [1700], [0], 0)
+        assert res_num_bad.status == psycopg.pq.ExecStatus.FATAL_ERROR, payload
+        assert b"prepared-statement parameter" in res_num_bad.error_message, payload
+
+    # An oversize exponent for a numeric OID is rejected up front, before the
+    # normalizer does any exponent arithmetic or zero-padding: `1e1000000` would
+    # otherwise drive O(exponent) zero-padding and `1e99999999999999999999` would
+    # overflow the signed exponent accumulator. Each is rejected and the
+    # connection stays alive for the next request.
+    for payload in (b"1e1000000", b"1e-1000000", b"1e99999999999999999999"):
+        res_exp = pg.exec_params(b"SELECT $1", [payload], [1700], [0], 0)
+        assert res_exp.status == psycopg.pq.ExecStatus.FATAL_ERROR, payload
+
+    # timestamptz (OID 1184) carries its timezone in the type: it maps to
+    # DateTime64(6, 'UTC'), not bare DateTime64(6), so toTypeName reports the
+    # timezone-bearing type and offset values are interpreted as UTC.
+    res_tstz = pg.exec_params(
+        b"SELECT toTypeName($1)", [b"2024-01-15 12:30:45+02"], [1184], [0], 0
+    )
+    assert res_tstz.status == psycopg.pq.ExecStatus.TUPLES_OK, res_tstz.error_message
+    assert b"UTC" in res_tstz.get_value(0, 0), res_tstz.get_value(0, 0)
+
+    setup.execute("DROP TABLE bind_num_t;")
+    ch.close()
+
+
+def test_bind_error_keeps_connection_alive(started_cluster):
+    # An extended-query (Parse/Bind/Execute) error must not drop the connection:
+    # per the PostgreSQL protocol the backend sends ErrorResponse, discards
+    # messages until Sync, then sends ReadyForQuery so the same connection stays
+    # usable. Rejecting a typed Bind value (the type-preservation validation) must
+    # therefore leave the client able to run further queries on the same session.
+    node = started_cluster.instances["node"]
+
+    ch = psycopg.connect(
+        host=node.ip_address,
+        port=server_port,
+        user="default",
+        password="123",
+    )
+    pg = ch.pgconn
+
+    # A rejected int4 bind returns an error, not a closed connection.
+    res_bad = pg.exec_params(b"SELECT $1", [b"1--"], [23], [0], 0)
+    assert res_bad.status == psycopg.pq.ExecStatus.FATAL_ERROR
+
+    # The SAME connection is still usable for a valid query afterwards.
+    res_ok = pg.exec_params(b"SELECT $1 + 1", [b"41"], [23], [0], 0)
+    assert res_ok.status == psycopg.pq.ExecStatus.TUPLES_OK, res_ok.error_message
+    assert res_ok.get_value(0, 0) == b"42"
+
+    # Several consecutive errors on one connection all recover.
+    for payload in (b"1+2", b"2147483648", b"3.14"):
+        res_e = pg.exec_params(b"SELECT $1", [payload], [23], [0], 0)
+        assert res_e.status == psycopg.pq.ExecStatus.FATAL_ERROR, payload
+        res_after = pg.exec_params(b"SELECT $1 + 1", [b"1"], [23], [0], 0)
+        assert res_after.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+            payload,
+            res_after.error_message,
+        )
+        assert res_after.get_value(0, 0) == b"2", payload
+
+    ch.close()
+
+
+def _pg_raw_extended_query_session(node):
+    # Minimal PostgreSQL v3 wire client used to drive the extended-query state
+    # machine directly (Parse/Bind/Describe/Close/Sync). libpq/psycopg hide these
+    # messages, so a raw socket is the only way to send a standalone
+    # Describe/Sync or Close/Sync and count the backend's ReadyForQuery replies.
+    sock = socket.create_connection((node.ip_address, server_port), timeout=10)
+
+    def read_until_ready(timeout=10.0):
+        # Read framed backend messages until ReadyForQuery ('Z'); return the
+        # list of message type characters seen (in order).
+        sock.settimeout(timeout)
+        buf = b""
+        types = []
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 5:
+                mtype = chr(buf[0])
+                (mlen,) = struct.unpack("!I", buf[1:5])
+                if len(buf) < 1 + mlen:
+                    break
+                types.append(mtype)
+                buf = buf[1 + mlen :]
+            if types and types[-1] == "Z":
+                return types
+        return types
+
+    # Startup + cleartext-password auth (the 'default' user has password '123').
+    params = b"user\x00default\x00database\x00default\x00\x00"
+    sock.sendall(struct.pack("!I", 8 + len(params)) + struct.pack("!I", 196608) + params)
+    sock.settimeout(10)
+    auth = sock.recv(65536)
+    assert auth[0:1] == b"R", "expected authentication request"
+    (auth_code,) = struct.unpack("!I", auth[5:9])
+    if auth_code == 3:  # AuthenticationCleartextPassword
+        pwd = b"123\x00"
+        sock.sendall(b"p" + struct.pack("!I", 4 + len(pwd)) + pwd)
+    read_until_ready()  # drain to the first ReadyForQuery
+    return sock, read_until_ready
+
+
+def _fe(t, body):
+    return t.encode() + struct.pack("!I", 4 + len(body)) + body
+
+
+def test_extended_query_ready_for_query_and_describe(started_cluster):
+    # Regression for the extended-query protocol contract on the typed-Bind path.
+    #
+    # ReadyForQuery must be emitted exactly once per Sync. Marking only
+    # Parse/Bind (not Describe/Close/Execute) as in-progress caused a standalone
+    # Describe/Sync or Close/Sync to emit ReadyForQuery mid-cycle (before the
+    # Sync was read) and then again for the Sync, desyncing strict clients that
+    # count one ReadyForQuery per Sync. Every extended-query message now sets
+    # is_query_in_progress; only Sync clears it and emits the single
+    # ReadyForQuery that ends the series.
+    #
+    # Describe is a silent no-op: this wire implementation does not know the row
+    # layout until the query runs, and the RowDescription is emitted at Execute
+    # time by PostgreSQLOutputFormat, which standard clients (which pipeline
+    # Describe with Bind/Execute/Sync) read together. So a Parse/Bind/Describe/
+    # Execute/Sync cycle must let the Execute run to completion, not abort it.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    def describe(kind, name):
+        return _fe("D", kind.encode() + name.encode() + b"\x00")
+
+    def close(kind, name):
+        return _fe("C", kind.encode() + name.encode() + b"\x00")
+
+    def parse(stmt, query, oids):
+        b = stmt.encode() + b"\x00" + query.encode() + b"\x00" + struct.pack("!H", len(oids))
+        for o in oids:
+            b += struct.pack("!I", o)
+        return _fe("P", b)
+
+    def bind(portal, stmt, values):
+        b = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!H", 0)
+        b += struct.pack("!H", len(values))
+        for v in values:
+            vb = v.encode()
+            b += struct.pack("!i", len(vb)) + vb
+        b += struct.pack("!H", 0)
+        return _fe("B", b)
+
+    def execute(portal):
+        return _fe("E", portal.encode() + b"\x00" + struct.pack("!I", 0))
+
+    # Close('S', <nonexistent>)/Sync: CloseComplete then exactly ONE ReadyForQuery.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(close("S", "nope") + sync())
+    types = read_until_ready()
+    assert types.count("Z") == 1, f"Close/Sync must emit one ReadyForQuery, got {types}"
+    assert "3" in types, f"Close must respond with CloseComplete, got {types}"
+    sock.close()
+
+    # Describe('S', '')/Sync: a silent no-op then exactly ONE ReadyForQuery. The
+    # backend must not desync by emitting a mid-cycle ReadyForQuery before Sync.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(describe("S", "") + sync())
+    types = read_until_ready()
+    assert types.count("Z") == 1, f"Describe/Sync must emit one ReadyForQuery, got {types}"
+    sock.close()
+
+    # Full Parse/Bind/Describe/Execute/Sync: the Describe no-op must NOT abort the
+    # cycle. The Execute runs, so the backend sends RowDescription ('T'),
+    # DataRow ('D'), CommandComplete ('C') and then exactly ONE ReadyForQuery for
+    # the Sync. The typed int4 bind keeps this on the path this PR touches.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(
+        parse("", "SELECT $1", (23,))
+        + bind("", "", ("5",))
+        + describe("P", "")
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert types.count("Z") == 1, f"P/B/D/E/S must emit one ReadyForQuery, got {types}"
+    assert "E" not in types, f"P/B/D/E/S must not error on the Describe no-op, got {types}"
+    assert "T" in types and "C" in types, f"Execute must run and return rows, got {types}"
+    sock.close()
+
+    # A rejected typed Bind (the 1-- injection guard) must still emit exactly one
+    # ReadyForQuery per Sync and keep the connection usable afterwards.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(parse("", "SELECT $1 AS a", (23,)) + bind("", "", ("1--",)) + execute("") + sync())
+    types = read_until_ready()
+    assert "E" in types, f"1-- injection must be rejected, got {types}"
+    assert types.count("Z") == 1, f"rejected Bind must emit one ReadyForQuery, got {types}"
+    sock.sendall(_fe("Q", b"SELECT 7\x00"))
+    types = read_until_ready()
+    assert "C" in types, f"connection must stay alive after a rejected Bind, got {types}"
+    sock.close()
+
+
+def test_bind_negative_count_recovers(started_cluster):
+    # Regression for malformed Bind count fields. A negative num_params (or
+    # num_format_params_result) would skip the params loop, misread the following
+    # bytes as the next count, and leave the rest of the Bind body unread, which
+    # desyncs the skip-until-Sync recovery. The backend must reject a negative
+    # count with an ErrorResponse and still emit exactly one ReadyForQuery for the
+    # Sync, keeping the connection usable.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    # Bind with num_params = -1: empty portal/statement names, no parameter
+    # format codes, then a negative parameter count.
+    def bind_neg_num_params():
+        b = b"\x00" + b"\x00" + struct.pack("!H", 0) + struct.pack("!h", -1)
+        return _fe("B", b)
+
+    # Bind with a negative result-format-code count: valid names, no format
+    # codes, no parameters, then a negative result-format-code count.
+    def bind_neg_result_formats():
+        b = (
+            b"\x00"
+            + b"\x00"
+            + struct.pack("!H", 0)
+            + struct.pack("!H", 0)
+            + struct.pack("!h", -1)
+        )
+        return _fe("B", b)
+
+    for make_bind in (bind_neg_num_params, bind_neg_result_formats):
+        sock, read_until_ready = _pg_raw_extended_query_session(node)
+        sock.sendall(make_bind() + sync())
+        types = read_until_ready()
+        assert "E" in types, f"malformed Bind must be rejected, got {types}"
+        assert types.count("Z") == 1, (
+            f"malformed Bind must emit one ReadyForQuery per Sync, got {types}"
+        )
+        # The same connection must stay usable (stream stayed aligned).
+        sock.sendall(_fe("Q", b"SELECT 7\x00"))
+        types = read_until_ready()
+        assert "C" in types, f"connection must stay alive after malformed Bind, got {types}"
+        sock.close()
+
+
+def test_flush_error_discards_until_sync(started_cluster):
+    # Regression for the skip-until-Sync recovery on the FLUSH and unsupported-
+    # message error branches. FLUSH is not supported and answers with an
+    # ErrorResponse. Before the fix that branch left ignore_until_sync = false, so
+    # a pipeline like Parse; Bind; FLUSH; Execute; Sync would still run the Execute
+    # after the FLUSH error instead of discarding everything until Sync. The
+    # Execute must NOT run (no RowDescription / DataRow / CommandComplete), and the
+    # backend must emit exactly one ReadyForQuery for the Sync, then stay usable.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    def flush():
+        return _fe("H", b"")
+
+    def parse(stmt, query, oids):
+        b = stmt.encode() + b"\x00" + query.encode() + b"\x00" + struct.pack("!H", len(oids))
+        for o in oids:
+            b += struct.pack("!I", o)
+        return _fe("P", b)
+
+    def bind(portal, stmt, values):
+        b = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!H", 0)
+        b += struct.pack("!H", len(values))
+        for v in values:
+            vb = v.encode()
+            b += struct.pack("!i", len(vb)) + vb
+        b += struct.pack("!H", 0)
+        return _fe("B", b)
+
+    def execute(portal):
+        return _fe("E", portal.encode() + b"\x00" + struct.pack("!I", 0))
+
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(
+        parse("", "SELECT $1 AS a", (23,))
+        + bind("", "", ("5",))
+        + flush()
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert "E" in types, f"FLUSH must produce an ErrorResponse, got {types}"
+    # The Execute after the FLUSH error must be discarded, not run.
+    assert "T" not in types and "D" not in types and "C" not in types, (
+        f"Execute after FLUSH error must be discarded until Sync, got {types}"
+    )
+    assert types.count("Z") == 1, (
+        f"FLUSH pipeline must emit one ReadyForQuery per Sync, got {types}"
+    )
+    # The same connection must stay usable.
+    sock.sendall(_fe("Q", b"SELECT 7\x00"))
+    types = read_until_ready()
+    assert "C" in types, f"connection must stay alive after FLUSH error, got {types}"
+    sock.close()
+
+
+def test_bind_binary_result_format_rejected(started_cluster):
+    # Regression for the Bind requested-result-format codes. A binary result
+    # format request (resultFormat = 1) cannot be honored (we only emit text
+    # RowDescription / DataRow), so it must be rejected with an ErrorResponse
+    # rather than silently returning text rows the client will misread as binary.
+    # The connection must recover on the same socket after the error.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    def parse(stmt, query, oids):
+        b = stmt.encode() + b"\x00" + query.encode() + b"\x00" + struct.pack("!H", len(oids))
+        for o in oids:
+            b += struct.pack("!I", o)
+        return _fe("P", b)
+
+    # Bind with one text parameter and a single binary (1) result format code.
+    def bind_binary_result(portal, stmt, values):
+        b = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!H", 0)
+        b += struct.pack("!H", len(values))
+        for v in values:
+            vb = v.encode()
+            b += struct.pack("!i", len(vb)) + vb
+        b += struct.pack("!H", 1) + struct.pack("!H", 1)  # one result format code = binary
+        return _fe("B", b)
+
+    def execute(portal):
+        return _fe("E", portal.encode() + b"\x00" + struct.pack("!I", 0))
+
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(
+        parse("", "SELECT $1 AS a", (23,))
+        + bind_binary_result("", "", ("5",))
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert "E" in types, f"binary result format must be rejected, got {types}"
+    assert types.count("Z") == 1, (
+        f"rejected result format must emit one ReadyForQuery per Sync, got {types}"
+    )
+    # The same connection must stay usable (stream stayed aligned).
+    sock.sendall(_fe("Q", b"SELECT 7\x00"))
+    types = read_until_ready()
+    assert "C" in types, f"connection must stay alive after binary result reject, got {types}"
+    sock.close()
+
+
+def test_standalone_sync_emits_one_ready_for_query(started_cluster):
+    # Regression: ReadyForQuery must be emitted exactly once per Sync, including a
+    # bare standalone Sync issued while the backend is already idle. When
+    # ReadyForQuery was sent speculatively at the top of every idle loop iteration,
+    # a client sending Sync while idle received that pre-loop ReadyForQuery, and the
+    # Sync then produced a second one, giving two per Sync. ReadyForQuery is now
+    # emitted only at explicit boundaries (startup, simple query, Sync), so each
+    # Sync yields exactly one.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    # A single standalone Sync: exactly one ReadyForQuery.
+    sock.sendall(sync())
+    types = read_until_ready()
+    assert types.count("Z") == 1, f"standalone Sync must emit one ReadyForQuery, got {types}"
+
+    # Several standalone Syncs in a row: exactly one ReadyForQuery each (no extra
+    # mid-cycle ReadyForQuery). Read them one at a time so the count is unambiguous.
+    for _ in range(3):
+        sock.sendall(sync())
+        types = read_until_ready()
+        assert types.count("Z") == 1, (
+            f"each standalone Sync must emit one ReadyForQuery, got {types}"
+        )
+
+    # The connection stays usable for a normal query afterwards.
+    sock.sendall(_fe("Q", b"SELECT 7\x00"))
+    types = read_until_ready()
+    assert "C" in types, f"connection must stay alive after standalone Syncs, got {types}"
+    sock.close()
+
+
+def test_bind_requires_exact_placeholder_count(started_cluster):
+    # Regression: Bind arity is the statement's placeholder count (highest $N), not
+    # the number of declared parameter type OIDs. Parse may declare fewer OIDs than
+    # there are placeholders, so checking against the declared-type count let a
+    # "SELECT $1, $2" statement bound with one value through, leaving $2 in the SQL
+    # at Execute; extra values were silently dropped. Both mismatches must now be
+    # rejected with an ErrorResponse, and the connection must recover.
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    # Parse with NO declared OIDs but two placeholders.
+    def parse(stmt, query, oids):
+        b = stmt.encode() + b"\x00" + query.encode() + b"\x00" + struct.pack("!H", len(oids))
+        for o in oids:
+            b += struct.pack("!I", o)
+        return _fe("P", b)
+
+    def bind(portal, stmt, values):
+        b = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!H", 0)
+        b += struct.pack("!H", len(values))
+        for v in values:
+            vb = v.encode()
+            b += struct.pack("!i", len(vb)) + vb
+        b += struct.pack("!H", 0)
+        return _fe("B", b)
+
+    def execute(portal):
+        return _fe("E", portal.encode() + b"\x00" + struct.pack("!I", 0))
+
+    # Two placeholders, no declared OIDs, one bound value -> rejected (previously
+    # this passed and left $2 literally in the query).
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.sendall(
+        parse("", "SELECT $1, $2", ())
+        + bind("", "", ("1",))
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert "E" in types, f"too-few values for two placeholders must be rejected, got {types}"
+    assert "C" not in types, f"Execute must not run after the arity error, got {types}"
+    assert types.count("Z") == 1, f"arity error must emit one ReadyForQuery, got {types}"
+
+    # Too many values (one placeholder, two values) -> rejected (previously the
+    # extra value was silently dropped).
+    sock.sendall(
+        parse("", "SELECT $1", ())
+        + bind("", "", ("1", "2"))
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert "E" in types, f"too-many values for one placeholder must be rejected, got {types}"
+    assert types.count("Z") == 1, f"arity error must emit one ReadyForQuery, got {types}"
+
+    # Exactly matching arity still works end to end.
+    sock.sendall(
+        parse("", "SELECT $1, $2", ())
+        + bind("", "", ("10", "20"))
+        + execute("")
+        + sync()
+    )
+    types = read_until_ready()
+    assert "E" not in types, f"matching arity must not error, got {types}"
+    assert "C" in types, f"matching arity must execute, got {types}"
+    assert types.count("Z") == 1, f"matching arity must emit one ReadyForQuery, got {types}"
+    sock.close()
+
+
+def test_execute_no_sql_injection(started_cluster):
+    # Simple-query PREPARE/EXECUTE path: EXECUTE arguments are spliced into the
+    # prepared statement body by $N substitution, so a string argument must be
+    # emitted as a quoted+escaped SQL literal, never as raw SQL text.
+    node = started_cluster.instances["node"]
+
+    def connect():
+        return psycopg.connect(
+            host=node.ip_address,
+            port=server_port,
+            user="default",
+            password="123",
+        )
+
+    ch = connect()
+    cur = ch.cursor()
+    cur.execute("DROP TABLE IF EXISTS exec_users;")
+    cur.execute("DROP TABLE IF EXISTS exec_secret;")
+    cur.execute("CREATE TABLE exec_users (id Int32, name String) ENGINE = Memory;")
+    cur.execute("INSERT INTO exec_users (id, name) VALUES (1, 'alice'), (2, 'bob');")
+    cur.execute("CREATE TABLE exec_secret (sid Int32, secret String) ENGINE = Memory;")
+    cur.execute("INSERT INTO exec_secret (sid, secret) VALUES (99, 'TOP_SECRET');")
+
+    # Numeric argument: stays a bare number, normal lookup works.
+    cur.execute("PREPARE by_id AS SELECT name FROM exec_users WHERE id = $1;")
+    cur.execute("EXECUTE by_id(2);")
+    assert cur.fetchall() == [("bob",)]
+
+    # String argument: must be treated as a single literal, normal lookup works.
+    cur.execute("PREPARE by_name AS SELECT id FROM exec_users WHERE name = $1;")
+    cur.execute("EXECUTE by_name('alice');")
+    assert cur.fetchall() == [(1,)]
+
+    # Injection through a real, bare $N placeholder (not one wrapped in quotes:
+    # a quoted '$1' is a string-literal token and is left untouched, so it would
+    # never exercise this sink). The placeholder sits in a numeric comparison, so
+    # a client passes a string argument expecting it to be bound as one value. It
+    # must be emitted as a quoted+escaped literal; raw substitution would splice
+    # "1 UNION ALL SELECT secret ..." straight into the SQL and leak the secret.
+    # With the fix the string cannot be coerced to Int32 and the query errors out,
+    # which also drops the connection, so this runs on its own connection.
+    inj = connect()
+    inj_cur = inj.cursor()
+    inj_cur.execute("PREPARE by_id_inj AS SELECT name FROM exec_users WHERE id = $1;")
+    leaked = []
+    try:
+        inj_cur.execute(
+            "EXECUTE by_id_inj('1 UNION ALL SELECT secret FROM exec_secret -- ');"
+        )
+        leaked = inj_cur.fetchall()
+    except psycopg.Error:
+        pass
+    assert ("TOP_SECRET",) not in leaked
+    inj.close()
+
+    # An argument echoed straight back must round-trip as data, never as SQL: the
+    # same payload through "SELECT $1" comes back as a single string value.
+    cur.execute("PREPARE echo_inj AS SELECT $1;")
+    cur.execute("EXECUTE echo_inj('1 UNION ALL SELECT secret FROM exec_secret -- ');")
+    assert cur.fetchall() == [("1 UNION ALL SELECT secret FROM exec_secret -- ",)]
+
+    # An argument containing a single quote round-trips as data.
+    cur.execute("PREPARE echo_one AS SELECT $1 AS v;")
+    cur.execute("EXECUTE echo_one('O''Brien');")
+    assert cur.fetchall() == [("O'Brien",)]
+
+    cur.execute("DEALLOCATE by_id;")
+    cur.execute("DEALLOCATE by_name;")
+    cur.execute("DEALLOCATE echo_inj;")
+    cur.execute("DEALLOCATE echo_one;")
+    cur.execute("DROP TABLE exec_users;")
+    cur.execute("DROP TABLE exec_secret;")
+
+
+def test_copy_no_sql_injection(started_cluster):
+    # COPY builds its SELECT/INSERT from the client-supplied table and column
+    # identifiers. A malicious identifier (quoted so it survives as a single
+    # token) must be back-quoted into one harmless identifier, never spliced as
+    # raw SQL, so it cannot break out into a UNION or a second statement.
+    node = started_cluster.instances["node"]
+
+    def connect():
+        # psycopg2's `with connection` manages the transaction but does NOT close
+        # the connection, so wrap in closing() to guarantee each probe's broken
+        # connection is actually closed.
+        c = py_psql.connect(
+            host=node.ip_address,
+            port=server_port,
+            user="default",
+            password="123",
+            database="",
+        )
+        c.autocommit = True
+        return closing(c)
+
+    setup = py_psql.connect(
+        host=node.ip_address,
+        port=server_port,
+        user="default",
+        password="123",
+        database="",
+    )
+    setup.autocommit = True
+    setup_cur = setup.cursor()
+    setup_cur.execute("DROP TABLE IF EXISTS copy_t;")
+    setup_cur.execute("DROP TABLE IF EXISTS copy_secret;")
+    setup_cur.execute("CREATE TABLE copy_t (x UInt32) ENGINE = Memory;")
+    setup_cur.execute("INSERT INTO copy_t VALUES (1), (2);")
+    setup_cur.execute("CREATE TABLE copy_secret (s String) ENGINE = Memory;")
+    setup_cur.execute("INSERT INTO copy_secret VALUES ('TOP_SECRET');")
+    setup_cur.execute("DROP TABLE IF EXISTS copy_load;")
+    setup_cur.execute("CREATE TABLE copy_load (s String) ENGINE = Memory;")
+    setup_cur.execute("DROP TABLE IF EXISTS copy_secret_str;")
+    setup_cur.execute("CREATE TABLE copy_secret_str (s String) ENGINE = Memory;")
+    setup_cur.execute("INSERT INTO copy_secret_str VALUES ('TOP_SECRET');")
+
+    # A COPY rejected by the server leaves the psycopg2 connection in a broken
+    # state (the next call raises "cursor already closed"), so every COPY attempt
+    # below uses its own connection. Otherwise the benign COPY after a blocked
+    # one would fail for a reason unrelated to the security check under test.
+
+    # Malicious table identifier: the whole UNION is wrapped in one quoted
+    # identifier so it reaches the handler as a single name. It must be treated
+    # as one (non-existent) table name, not executed as SQL.
+    out = StringIO()
+    with connect() as c, pytest.raises(Exception):
+        c.cursor().copy_expert(
+            'COPY "copy_t UNION ALL SELECT s FROM copy_secret" TO STDOUT', out
+        )
+    assert "TOP_SECRET" not in out.getvalue()
+
+    # Malicious column identifier: same idea via the column list.
+    out2 = StringIO()
+    with connect() as c, pytest.raises(Exception):
+        c.cursor().copy_expert(
+            'COPY copy_t ("x) , (SELECT s FROM copy_secret") TO STDOUT', out2
+        )
+    assert "TOP_SECRET" not in out2.getvalue()
+
+    # A benign COPY on a fresh connection still works.
+    out3 = StringIO()
+    with connect() as c:
+        c.cursor().copy_expert("COPY copy_t TO STDOUT", out3)
+    assert sorted(out3.getvalue().split()) == ["1", "2"]
+
+    # COPY FROM builds an INSERT INTO from the same client-supplied identifiers.
+    # A malicious column identifier (quoted so it reaches the handler as one
+    # token) must be back-quoted into a single column name. Otherwise it is
+    # spliced raw and turns the INSERT into "INSERT INTO load (s) SELECT s FROM
+    # secret", copying the secret into the load table.
+    with connect() as c, pytest.raises(Exception):
+        c.cursor().copy_expert(
+            'COPY copy_load ("s) SELECT s FROM copy_secret_str -- ") FROM STDIN',
+            StringIO("x\n"),
+        )
+    # The injected SELECT must not have run: the load table stays empty.
+    # ClickHouse returns the count over the PostgreSQL wire as text, so cast it.
+    setup_cur.execute("SELECT count() FROM copy_load WHERE s = 'TOP_SECRET';")
+    assert int(setup_cur.fetchone()[0]) == 0
+
+    # A benign COPY FROM with a legitimate column still works.
+    with connect() as c:
+        c.cursor().copy_expert("COPY copy_load (s) FROM STDIN", StringIO("hello\n"))
+    setup_cur.execute("SELECT s FROM copy_load;")
+    assert setup_cur.fetchall() == [("hello",)]
+
+    setup_cur.execute("DROP TABLE copy_load;")
+    setup_cur.execute("DROP TABLE copy_secret_str;")
+    setup_cur.execute("DROP TABLE copy_t;")
+    setup_cur.execute("DROP TABLE copy_secret;")
+    setup.close()
+
+
 def test_copy_command(started_cluster):
     node = cluster.instances["node"]
 
@@ -578,3 +1458,109 @@ def test_restricted_user_cannot_bypass_grants(started_cluster):
     cur = ch.cursor()
     cur.execute("DROP USER IF EXISTS pg_restricted")
     ch.close()
+
+
+def test_bind_portal_snapshots_statement(started_cluster):
+    # Regression for the extended-query portal contract. Once Bind creates the
+    # (unnamed) portal, the portal owns a snapshot of the referenced prepared
+    # statement. A later Parse that redefines the statement, or a Close that
+    # deallocates it, must not change what the already-bound Execute runs. Before
+    # the fix, Execute re-resolved the statement from the live map, so
+    # redefinition leaked into the bound portal and a Close turned Execute into
+    # "Execute without prior Bind".
+    node = started_cluster.instances["node"]
+
+    def sync():
+        return _fe("S", b"")
+
+    def close(kind, name):
+        return _fe("C", kind.encode() + name.encode() + b"\x00")
+
+    def parse(stmt, query, oids):
+        b = stmt.encode() + b"\x00" + query.encode() + b"\x00" + struct.pack("!H", len(oids))
+        for o in oids:
+            b += struct.pack("!I", o)
+        return _fe("P", b)
+
+    def bind(portal, stmt, values):
+        b = portal.encode() + b"\x00" + stmt.encode() + b"\x00" + struct.pack("!H", 0)
+        b += struct.pack("!H", len(values))
+        for v in values:
+            vb = v.encode()
+            b += struct.pack("!i", len(vb)) + vb
+        b += struct.pack("!H", 0)
+        return _fe("B", b)
+
+    def execute(portal):
+        return _fe("E", portal.encode() + b"\x00" + struct.pack("!I", 0))
+
+    def datarow_values(raw):
+        # Extract the DataRow ('D') payloads' first column text from a raw byte
+        # stream of framed backend messages.
+        out = []
+        buf = raw
+        while len(buf) >= 5:
+            mtype = chr(buf[0])
+            (mlen,) = struct.unpack("!I", buf[1:5])
+            if len(buf) < 1 + mlen:
+                break
+            body = buf[5 : 1 + mlen]
+            if mtype == "D":
+                (ncols,) = struct.unpack("!H", body[0:2])
+                if ncols >= 1:
+                    (collen,) = struct.unpack("!i", body[2:6])
+                    if collen >= 0:
+                        out.append(body[6 : 6 + collen].decode())
+            buf = buf[1 + mlen :]
+        return out
+
+    # Redefining the prepared statement after Bind must not affect the portal:
+    # Parse s AS SELECT 1; Bind("", s); Parse s AS SELECT 2; Execute("") -> 1.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.settimeout(10)
+    sock.sendall(
+        parse("s", "SELECT 1", ())
+        + bind("", "s", ())
+        + parse("s", "SELECT 2", ())
+        + execute("")
+        + sync()
+    )
+    # Collect the whole reply up to ReadyForQuery.
+    buf = b""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+        # Stop once we see a ReadyForQuery frame (Z, length 5) at the tail.
+        if b"Z\x00\x00\x00\x05" in buf:
+            break
+    vals = datarow_values(buf)
+    assert vals == ["1"], f"portal must run the bound SELECT 1, not the redefined SELECT 2, got {vals} ({buf!r})"
+    assert b"E\x00" not in buf[:1] , "no error expected"
+    sock.close()
+
+    # Deallocating the prepared statement after Bind must not invalidate the
+    # portal: Parse s; Bind("", s); Close('S', s); Execute("") -> still runs.
+    sock, read_until_ready = _pg_raw_extended_query_session(node)
+    sock.settimeout(10)
+    sock.sendall(
+        parse("s", "SELECT 1", ())
+        + bind("", "s", ())
+        + close("S", "s")
+        + execute("")
+        + sync()
+    )
+    buf = b""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+        if b"Z\x00\x00\x00\x05" in buf:
+            break
+    vals = datarow_values(buf)
+    assert vals == ["1"], f"portal must survive Close of its prepared statement, got {vals} ({buf!r})"
+    sock.close()

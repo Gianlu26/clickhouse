@@ -9,17 +9,23 @@
 #include <Common/Exception.h>
 #include <Common/logger_useful.h>
 #include <Common/Base64.h>
+#include <Common/quoteString.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Poco/RegularExpression.h>
 #include <Poco/Net/StreamSocket.h>
+#include <Parsers/Lexer.h>
 #include <Parsers/ParserPreparedStatement.h>
 #include <Poco/RandomStream.h>
 #include <Poco/SHA1Engine.h>
 #include <Access/Credentials.h>
 #include <algorithm>
+#include <limits>
+#include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <Interpreters/Context.h>
 #include <Access/AccessControl.h>
@@ -717,6 +723,12 @@ public:
     String function_name;
     String sql_query;
     Int16 num_params{};
+    /// Declared parameter type OIDs from the Parse message, in order. Clients
+    /// send these so a bound value keeps its declared type; we use them to emit
+    /// a numeric parameter as a bare literal instead of a quoted string (so e.g.
+    /// `SELECT $1 + 1` and `LIMIT $1` keep working). An OID of 0 means the type
+    /// is unspecified and the value is treated as text.
+    VectorWithMemoryTracking<Int32> parameter_types;
 
     void deserialize(ReadBuffer & in) override
     {
@@ -725,9 +737,16 @@ public:
         readNullTerminated(function_name, in);
         readNullTerminated(sql_query, in);
         readBinaryBigEndian(num_params, in);
+        if (num_params < 0)
+            throw Exception(ErrorCodes::UNKNOWN_PACKET_FROM_CLIENT,
+                            "Wrong parameter count {} in Parse message, it must not be negative", num_params);
+        parameter_types.reserve(num_params);
         Int32 oid_param = 0;
         for (int i = 0; i < num_params; ++i)
+        {
             readBinaryBigEndian(oid_param, in);
+            parameter_types.push_back(oid_param);
+        }
     }
 
     MessageType getMessageType() const override
@@ -763,8 +782,25 @@ class BindQuery : FrontMessage
 public:
     String portal_name;
     String function_name;
-    VectorWithMemoryTracking<String> parameters;
+    /// A bound parameter is either a client-supplied value (std::nullopt means
+    /// the SQL NULL sentinel, length -1 on the wire) or a text/binary payload.
+    /// The value is stored raw here; quoting into a SQL literal happens when the
+    /// statement body is assembled (see PreparedStatemetsManager::getStatement).
+    VectorWithMemoryTracking<std::optional<String>> parameters;
     Int16 num_params{};
+    /// True if any parameter carries a binary (non-text) format code. We only
+    /// support the text format, but the whole message is still consumed here so
+    /// the byte stream stays aligned on the next message boundary; the caller
+    /// rejects the binary format after deserialization (see attachBindQuery).
+    /// Rejecting mid-deserialization would leave the stream misaligned and break
+    /// the error-recovery skip-until-Sync path.
+    bool has_binary_format_param = false;
+    /// True if any requested result column format code is non-text (binary). We
+    /// only emit text RowDescription/DataRow (see PostgreSQLOutputFormat), so a
+    /// binary result request cannot be honored. Recorded here and rejected by the
+    /// caller after the whole message is consumed, for the same stream-alignment
+    /// reason as has_binary_format_param above.
+    bool has_binary_result_format_param = false;
 
     void deserialize(ReadBuffer & in) override
     {
@@ -773,14 +809,31 @@ public:
         readNullTerminated(portal_name, in);
         readNullTerminated(function_name, in);
 
+        /// Per-parameter format codes (0 = text, 1 = binary). Count semantics:
+        /// 0 means all parameters are text, 1 means the single code applies to
+        /// every parameter, otherwise there is one code per parameter. We only
+        /// support text: a binary payload would have to be decoded using the
+        /// declared type, which this handler does not do. Record that a binary
+        /// code is present and let the caller reject it once the message is fully
+        /// read, rather than splice raw bytes into the statement body.
         Int16 num_format_params = 0;
         readBinaryBigEndian(num_format_params, in);
+        if (num_format_params < 0)
+            throw Exception(ErrorCodes::UNKNOWN_PACKET_FROM_CLIENT,
+                            "Wrong parameter format code count {} in Bind message, it must not be negative", num_format_params);
         Int16 format_param = 0;
         for (Int16 i = 0; i < num_format_params; ++i)
         {
             readBinaryBigEndian(format_param, in);
+            /// FormatCode is declared further down in this header; 0 is TEXT,
+            /// anything else (1 = BINARY) is unsupported here.
+            if (format_param != 0)
+                has_binary_format_param = true;
         }
         readBinaryBigEndian(num_params, in);
+        if (num_params < 0)
+            throw Exception(ErrorCodes::UNKNOWN_PACKET_FROM_CLIENT,
+                            "Wrong parameter count {} in Bind message, it must not be negative", num_params);
         for (int i = 0; i < num_params; ++i)
         {
             Int32 sz_param = 0;
@@ -792,19 +845,29 @@ public:
                                 "Wrong parameter length {} in Bind message, it must not be less than -1", sz_param);
             if (sz_param == -1)
             {
-                parameters.emplace_back("NULL");
+                parameters.emplace_back(std::nullopt);
                 continue;
             }
             String current_param(sz_param, 0);
             in.readStrict(current_param.data(), sz_param);
-            parameters.push_back(current_param);
+            parameters.push_back(std::move(current_param));
         }
 
         Int16 num_format_params_result = 0;
         readBinaryBigEndian(num_format_params_result, in);
+        if (num_format_params_result < 0)
+            throw Exception(ErrorCodes::UNKNOWN_PACKET_FROM_CLIENT,
+                            "Wrong result format code count {} in Bind message, it must not be negative", num_format_params_result);
         Int16 format_param_result = 0;
         for (Int16 i = 0; i < num_format_params_result; ++i)
+        {
             readBinaryBigEndian(format_param_result, in);
+            /// 0 = TEXT, anything else (1 = BINARY) requests binary result
+            /// columns, which this handler cannot produce. Record it and let the
+            /// caller reject once the message is fully read (stream stays aligned).
+            if (format_param_result != 0)
+                has_binary_result_format_param = true;
+        }
     }
 
     MessageType getMessageType() const override
@@ -1720,12 +1783,18 @@ public:
         if (limit_statements && statements.size() + 1 >= limit_statements.value())
             throw Exception(ErrorCodes::LIMIT_EXCEEDED, "Statements limit exceeded");
 
-        statements[statement->function_name] = statement->function_body;
+        statements[statement->function_name] =
+            PreparedStatement{statement->function_body, statement->parameter_types, countPlaceholders(statement->function_body)};
     }
 
     String getStatement(ASTExecute * execute)
     {
-        return getStatement(execute->function_name, execute->arguments);
+        /// The simple PREPARE/EXECUTE path has no declared parameter types; the
+        /// arguments are already formatted as SQL literals by the parser.
+        auto it = statements.find(execute->function_name);
+        if (it == statements.end())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown statement");
+        return substitute(it->second.body, execute->arguments);
     }
 
     void deleteStatement(const String & function_name)
@@ -1758,54 +1827,465 @@ public:
                 "Named portals are not supported in the PostgreSQL wire protocol, "
                 "got portal name '{}'", query->portal_name);
 
+        /// We only understand the text format. A binary payload would have to be
+        /// decoded using the declared type, which this handler does not do, so
+        /// reject it rather than splice raw bytes into the statement body. The
+        /// Bind message was fully consumed by deserialize (the flag is only set),
+        /// so the byte stream stays aligned for the error-recovery path.
+        if (query->has_binary_format_param)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Binary format parameters are not supported in Bind messages, use the text format");
+
+        /// We only produce text result columns (see PostgreSQLOutputFormat, which
+        /// hard-codes text RowDescription/DataRow). A binary result format request
+        /// cannot be honored, so reject it rather than silently returning text
+        /// rows the client will misread. The Bind message was fully consumed by
+        /// deserialize, so the byte stream stays aligned for the error-recovery path.
+        if (query->has_binary_result_format_param)
+            throw Exception(ErrorCodes::NOT_IMPLEMENTED,
+                "Binary result format is not supported in Bind messages, use the text format");
+
+        /// `Bind` creates the (unnamed) portal, so resolve and snapshot the
+        /// referenced prepared statement now — not lazily at `Execute`. Per the
+        /// extended-query protocol, once `BindComplete` is sent the portal owns
+        /// its statement body/types: a later `Parse` that redefines the statement
+        /// or a `Close` that deallocates it must not change what `Execute` runs.
+        /// Re-resolving through the live `statements` map at `Execute` broke that
+        /// (`Parse s AS SELECT 1; Bind("",s); Parse s AS SELECT 2; Execute("")`
+        /// wrongly ran `SELECT 2`, and `Close('S','s')` between `Bind` and
+        /// `Execute` turned it into `Execute without prior Bind`).
+        auto it = statements.find(query->function_name);
+        if (it == statements.end())
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown statement");
+
+        /// Arity check. The frontend must supply exactly one value per placeholder
+        /// the statement text references. The declared-type count is NOT the arity:
+        /// PostgreSQL lets `Parse` send zero or fewer explicit OIDs than there are
+        /// `$N` placeholders (the rest are inferred), so checking against
+        /// `parameter_types.size()` would let `Parse "SELECT $1, $2"` + one-value
+        /// `Bind` through, leaving `$2` literally in the SQL at `Execute`, and would
+        /// silently ignore extra bound values (`substitute` drops arguments past the
+        /// highest referenced placeholder). Check against the true parameter count —
+        /// the highest `$N` in the body — recorded when the statement was stored.
+        if (query->parameters.size() != it->second.parameter_count)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                "Bind supplies {} parameter value(s) but the prepared statement has {} parameter(s)",
+                query->parameters.size(), it->second.parameter_count);
+
         /// For the unnamed portal, a new `Bind` replaces the previous one
         /// per the PostgreSQL extended-query protocol — clients such as Npgsql
         /// issue multiple Parse/Bind/Execute/Sync cycles per connection.
+        bound_statement = it->second;
         bind_query = std::move(query);
     }
 
     String getStatmentFromBind()
     {
-        if (!bind_query)
+        if (!bind_query || !bound_statement.has_value())
             throw Exception(ErrorCodes::UNEXPECTED_PACKET_FROM_CLIENT, "Execute without prior Bind");
 
-        auto result = getStatement(bind_query->function_name, bind_query->parameters);
+        /// Use the statement snapshotted at `Bind` time (see attachBindQuery),
+        /// not a fresh `statements` lookup — the portal is independent of any
+        /// later redefinition or `Close` of the prepared statement.
+        const auto & parameter_types = bound_statement->parameter_types;
 
-        return result;
+        /// Bind parameters arrive as untyped text from the wire. Turn each into a
+        /// safe SQL literal before it is spliced into the statement body. The NULL
+        /// sentinel becomes the SQL keyword NULL. For a value we use the declared
+        /// parameter type OID from the Parse message (see formatTypedParameter): a
+        /// type we can map to a ClickHouse type is emitted as
+        /// `accurateCast('<escaped value>', '<type>')`, which delegates parsing,
+        /// range/width checking and rejection to ClickHouse's own parser while
+        /// keeping the declared type (`int4` rejects `3.14` and out-of-range
+        /// `2147483648`, `numeric` keeps full precision as a Decimal, `bool`/`date`/
+        /// `uuid` stay their declared type). Every other OID becomes a quoted+escaped
+        /// string literal. Both forms are injection-safe by construction: the value
+        /// is always inside a quoted+escaped string literal (the cast argument or the
+        /// literal itself), so a parameter such as `x' UNION ALL SELECT ...`, `1--`
+        /// or `1+2` can never break out of the value position.
+        VectorWithMemoryTracking<String> arguments;
+        arguments.reserve(bind_query->parameters.size());
+        for (size_t i = 0; i < bind_query->parameters.size(); ++i)
+        {
+            const auto & parameter = bind_query->parameters[i];
+            if (!parameter.has_value())
+            {
+                arguments.emplace_back("NULL");
+                continue;
+            }
+            /// A parameter without a declared type (OID 0 or none) is treated as text.
+            const Int32 oid = i < parameter_types.size() ? parameter_types[i] : 0;
+            if (auto formatted = formatTypedParameter(oid, *parameter))
+                arguments.push_back(std::move(*formatted));
+            else
+                arguments.push_back(quoteString(*parameter));
+        }
+
+        return substitute(bound_statement->body, arguments);
     }
 
     void resetBindQuery()
     {
         bind_query.reset();
-    }
-
-    bool bindReferencesStatement(const String & function_name) const
-    {
-        return bind_query && bind_query->function_name == function_name;
+        bound_statement.reset();
     }
 
 private:
-    UnorderedMapWithMemoryTracking<String, String> statements;
+    struct PreparedStatement
+    {
+        String body;
+        /// Declared parameter type OIDs from the Parse message (empty for the
+        /// simple PREPARE/EXECUTE path). Used to format Bind values by type.
+        VectorWithMemoryTracking<Int32> parameter_types;
+        /// The statement's true parameter count: the highest `$N` referenced in
+        /// the body. This is the arity `Bind` must match exactly, independent of
+        /// how many parameter type OIDs `Parse` chose to declare.
+        size_t parameter_count = 0;
+    };
+
+    /// Count the statement's parameters as the highest `$N` placeholder in the
+    /// body (1-based). Mirrors `substitute`'s placeholder recognition: a `$`
+    /// followed by digits, tokenized as a BareWord by the Lexer. A `$` followed by
+    /// a non-digit is an identifier, not a placeholder.
+    static size_t countPlaceholders(const String & body)
+    {
+        size_t max_index = 0;
+        Lexer lexer(body.data(), body.data() + body.size());
+        for (Token token = lexer.nextToken(); !token.isEnd(); token = lexer.nextToken())
+        {
+            if (token.isError())
+                break;
+            std::string_view text(token.begin, token.size());
+            if (token.type != TokenType::BareWord || text.size() <= 1 || text[0] != '$')
+                continue;
+            size_t index = 0;
+            bool is_placeholder = true;
+            for (size_t i = 1; i < text.size(); ++i)
+            {
+                if (text[i] < '0' || text[i] > '9')
+                {
+                    is_placeholder = false;
+                    break;
+                }
+                /// Guard against overflow from an absurdly long digit run; such a
+                /// token cannot be a real placeholder anyway.
+                if (index > (std::numeric_limits<size_t>::max() - 9) / 10)
+                {
+                    is_placeholder = false;
+                    break;
+                }
+                index = index * 10 + static_cast<size_t>(text[i] - '0');
+            }
+            if (is_placeholder && index >= 1)
+                max_index = std::max(max_index, index);
+        }
+        return max_index;
+    }
+
+    UnorderedMapWithMemoryTracking<String, PreparedStatement> statements;
     std::optional<size_t> limit_statements;
     std::unique_ptr<PostgreSQLProtocol::Messaging::BindQuery> bind_query;
+    /// Snapshot of the prepared statement taken when the current `bind_query`
+    /// was attached. `Execute` reads this, so the portal stays valid even if the
+    /// prepared statement is later redefined by `Parse` or removed by `Close`.
+    std::optional<PreparedStatement> bound_statement;
 
-    String getStatement(const String & function_name, const VectorWithMemoryTracking<String> & arguments)
+    /// Returns true if the whole string is exactly one decimal numeric literal:
+    ///   [sign] digits [. digits] [ (e|E) [sign] digits ]
+    /// with at least one digit in the mantissa and no trailing characters. This is
+    /// a strict grammar check, not a per-character whitelist: a per-character check
+    /// accepts values like `1--`, `1+2` or `1-2` (every character is "numeric") that
+    /// are not a single literal — `1--` makes `Lexer` treat the rest of the query as
+    /// a line comment, and `1+2` / `1-2` splice an expression where a bound value is
+    /// expected. Requiring the value to parse as one literal end-to-end forbids that.
+    static bool isSingleNumericLiteral(const String & value)
     {
-        auto it = statements.find(function_name);
-        if (it == statements.end())
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Unknown statement");
+        const char * p = value.data();
+        const char * const end = p + value.size();
+        if (p == end)
+            return false;
 
-        auto body = it->second;
-        for (size_t i = 0; i < arguments.size(); ++i)
+        if (*p == '+' || *p == '-')
+            ++p;
+
+        bool has_mantissa_digit = false;
+        while (p != end && *p >= '0' && *p <= '9')
         {
-            auto templ = "$" + std::to_string(i + 1);
-            auto pos = body.find(templ);
-            if (pos != std::string::npos)
+            has_mantissa_digit = true;
+            ++p;
+        }
+        if (p != end && *p == '.')
+        {
+            ++p;
+            while (p != end && *p >= '0' && *p <= '9')
             {
-                body.replace(pos, templ.size(), arguments[i]);
+                has_mantissa_digit = true;
+                ++p;
             }
         }
-        return body;
+        if (!has_mantissa_digit)
+            return false;
+
+        if (p != end && (*p == 'e' || *p == 'E'))
+        {
+            ++p;
+            if (p != end && (*p == '+' || *p == '-'))
+                ++p;
+            bool has_exponent_digit = false;
+            while (p != end && *p >= '0' && *p <= '9')
+            {
+                has_exponent_digit = true;
+                ++p;
+            }
+            if (!has_exponent_digit)
+                return false;
+        }
+
+        return p == end;
+    }
+
+    /// Maximum number of significant digits a Decimal256 can hold (precision).
+    static constexpr UInt32 DECIMAL256_MAX_PRECISION = 76;
+
+    /// Bound on the magnitude of the decimal exponent we are willing to fold in.
+    /// The final value must fit Decimal256 (<= 76 significant digits), so any
+    /// exponent beyond a small multiple of that can never produce a representable
+    /// number and is rejected up front, before any exponent arithmetic or
+    /// zero-padding runs. This keeps the huge-exponent path cheap (no O(exponent)
+    /// zero-padding for `1e1000000`) and safe (no signed-Int64 overflow when
+    /// accumulating an exponent like `1e99999999999999999999`).
+    static constexpr Int64 MAX_ABS_EXPONENT = 1000;
+
+    /// Normalizes a validated numeric literal (see isSingleNumericLiteral) into a
+    /// plain, exponent-free decimal string plus the number of fractional digits
+    /// (scale). This lets a PostgreSQL `numeric` value be re-serialized as an exact
+    /// Decimal rather than reparsed as Float64 (which loses precision). Handles the
+    /// optional exponent by shifting the decimal point. Returns nullopt if the value
+    /// needs more significant digits than Decimal256 can represent, in which case
+    /// the exact semantics cannot be preserved and the caller rejects the value.
+    static std::optional<std::pair<String, UInt32>> normalizeDecimal(const String & value)
+    {
+        const char * p = value.data();
+        const char * const end = p + value.size();
+
+        bool negative = false;
+        if (p != end && (*p == '+' || *p == '-'))
+        {
+            negative = (*p == '-');
+            ++p;
+        }
+
+        /// Collect mantissa digits and remember where the decimal point sits,
+        /// measured as the number of digits to its right (fractional digits).
+        String digits;
+        Int64 point_from_right = 0;
+        bool seen_point = false;
+        for (; p != end && ((*p >= '0' && *p <= '9') || *p == '.'); ++p)
+        {
+            if (*p == '.')
+            {
+                seen_point = true;
+                continue;
+            }
+            digits += *p;
+            if (seen_point)
+                ++point_from_right;
+        }
+
+        /// Apply the exponent: a positive exponent moves the point right (fewer
+        /// fractional digits), a negative one moves it left (more).
+        if (p != end && (*p == 'e' || *p == 'E'))
+        {
+            ++p;
+            bool exp_negative = false;
+            if (p != end && (*p == '+' || *p == '-'))
+            {
+                exp_negative = (*p == '-');
+                ++p;
+            }
+            Int64 exp = 0;
+            for (; p != end && *p >= '0' && *p <= '9'; ++p)
+            {
+                exp = exp * 10 + (*p - '0');
+                /// Reject an oversize exponent before it can overflow Int64 or
+                /// drive O(exponent) zero-padding below. Clamping the accumulator
+                /// as soon as it exceeds the bound keeps the check cheap even for a
+                /// value with a very long exponent like `1e99999999999999999999`.
+                if (exp > MAX_ABS_EXPONENT)
+                    return std::nullopt;
+            }
+            point_from_right += exp_negative ? exp : -exp;
+        }
+
+        /// Strip leading zeros from the integer part but keep at least one digit.
+        size_t first_significant = 0;
+        while (first_significant + 1 < digits.size()
+               && digits[first_significant] == '0'
+               && static_cast<Int64>(digits.size() - first_significant) > point_from_right)
+            ++first_significant;
+        digits.erase(0, first_significant);
+
+        /// A negative point_from_right means trailing implicit zeros (e.g. 1e2 =
+        /// "100"); pad them in and clamp the scale to zero.
+        while (point_from_right < 0)
+        {
+            digits += '0';
+            ++point_from_right;
+        }
+        UInt32 scale = static_cast<UInt32>(point_from_right);
+
+        /// If there are more fractional digits than integer+fractional digits
+        /// (value like .5 -> "5" with scale 1), pad the integer side with a zero so
+        /// the emitted string is a well-formed decimal.
+        if (scale >= digits.size())
+            digits.insert(0, String(scale - digits.size() + 1, '0'));
+
+        if (scale > DECIMAL256_MAX_PRECISION || digits.size() > DECIMAL256_MAX_PRECISION)
+            return std::nullopt;
+
+        String plain;
+        if (negative)
+            plain += '-';
+        const size_t int_len = digits.size() - scale;
+        plain += digits.substr(0, int_len);
+        if (scale > 0)
+        {
+            plain += '.';
+            plain += digits.substr(int_len);
+        }
+        return std::make_pair(std::move(plain), scale);
+    }
+
+    /// Maps a declared PostgreSQL type OID to the ClickHouse type name a Bind value
+    /// of that type must be cast to, or nullptr when we have no safe mapping (the
+    /// caller then treats the value as text). Only types whose PostgreSQL text
+    /// representation is accepted verbatim by ClickHouse's parser are mapped, so the
+    /// cast below both preserves the declared type and enforces its exact
+    /// range/width (e.g. int4 rejects `2147483648`, oid rejects `-1`).
+    static const char * clickHouseTypeForOID(Int32 oid)
+    {
+        switch (oid)
+        {
+            case 16:   return "Bool";           /// bool
+            case 21:   return "Int16";          /// int2
+            case 23:   return "Int32";          /// int4
+            case 20:   return "Int64";          /// int8
+            case 26:   return "UInt32";         /// oid (unsigned)
+            case 700:  return "Float32";        /// float4
+            case 701:  return "Float64";        /// float8
+            case 1082: return "Date32";         /// date
+            case 1114: return "DateTime64(6)";  /// timestamp
+            /// timestamptz carries its timezone in the type semantics, so it maps
+            /// to DateTime64(6, 'UTC') (matching how PostgreSQL timestamptz is
+            /// mapped elsewhere in the codebase). Otherwise toTypeName would report
+            /// the wrong type and offset-bearing values would be reparsed as local
+            /// wall-clock time instead of UTC.
+            case 1184: return "DateTime64(6, 'UTC')";  /// timestamptz
+            case 2950: return "UUID";           /// uuid
+            default:   return nullptr;
+        }
+    }
+
+    /// Formats a Bind parameter declared with a PostgreSQL type OID as a
+    /// type-preserving SQL fragment, or returns nullopt when the OID has no safe
+    /// mapping (the caller then quotes the value as a string literal).
+    ///
+    /// A mapped OID is emitted as `accurateCast('<escaped value>', '<type>')`. This
+    /// hands parsing, range/width checking and rejection to ClickHouse's own parser
+    /// (accurateCast, unlike CAST, does not silently wrap on overflow), so the
+    /// declared type and exact value survive and out-of-range or malformed input for
+    /// the declared type is rejected rather than truncated: `int4` rejects `3.14` and
+    /// `2147483648`, `int2` rejects `32768`, `oid` rejects `-1`/`1e2`, `bool` keeps
+    /// its boolean type, `date`/`timestamp`/`uuid` keep theirs.
+    ///
+    /// `numeric` (OID 1700) is special: ClickHouse SQL has no Decimal literal (a bare
+    /// `2.11` would be reparsed as Float64, losing precision) and a fixed cast scale
+    /// would truncate, so the value is first validated and normalized to a plain,
+    /// exponent-free decimal string with its exact scale and cast to a Decimal256 of
+    /// that scale; a value needing more significant digits than Decimal256 can hold
+    /// is rejected rather than silently rounded.
+    ///
+    /// Every mapped branch is injection-safe by construction: the value is always
+    /// quoted+escaped inside the cast argument, so a payload such as `1--`, `1+2` or
+    /// `1 UNION ALL SELECT ...` stays inside the string literal and can never break
+    /// out of the value position.
+    static std::optional<String> formatTypedParameter(Int32 oid, const String & value)
+    {
+        if (oid == 1700) /// numeric
+        {
+            if (!isSingleNumericLiteral(value))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                                "Invalid value {} for a numeric prepared-statement parameter", quoteString(value));
+            auto normalized = normalizeDecimal(value);
+            if (!normalized)
+                throw Exception(ErrorCodes::BAD_ARGUMENTS,
+                                "Value {} for a numeric prepared-statement parameter exceeds the maximum "
+                                "representable Decimal precision", quoteString(value));
+            return fmt::format("accurateCast({}, 'Decimal256({})')", quoteString(normalized->first), normalized->second);
+        }
+
+        if (const char * type = clickHouseTypeForOID(oid))
+            /// Both the value and the type name are emitted as quoted+escaped SQL
+            /// string literals. Quoting the type name matters for types whose name
+            /// itself contains a quote, e.g. DateTime64(6, 'UTC') -> the inner
+            /// quotes are backslash-escaped so the cast argument stays a single
+            /// well-formed string literal.
+            return fmt::format("accurateCast({}, {})", quoteString(value), quoteString(type));
+
+        return std::nullopt;
+    }
+
+    /// Substitutes `$1`, `$2`, ... in the prepared statement body with the given
+    /// arguments. Each argument MUST already be a safe SQL fragment (a quoted
+    /// literal, a validated number, or NULL); callers are responsible for that
+    /// (the EXECUTE path uses FieldVisitorToString, the Bind path quoteString or
+    /// formatTypedParameter).
+    ///
+    /// Substitution runs over lexer tokens: a `$N` is replaced only where it is a
+    /// real token, never inside a string literal, quoted identifier, comment or
+    /// heredoc (there a quoted argument has no literal meaning and could break
+    /// out of the surrounding context), and a whole token must match so `$1` is
+    /// not taken for the prefix of `$10`.
+    static String substitute(const String & body, const VectorWithMemoryTracking<String> & arguments)
+    {
+        String result;
+        result.reserve(body.size());
+        Lexer lexer(body.data(), body.data() + body.size());
+        for (Token token = lexer.nextToken(); !token.isEnd(); token = lexer.nextToken())
+        {
+            if (token.isError())
+            {
+                /// Malformed SQL: emit the rest verbatim and let the parser report it.
+                result.append(token.begin, body.data() + body.size());
+                break;
+            }
+
+            std::string_view text(token.begin, token.size());
+            if (token.type == TokenType::BareWord && text.size() > 1 && text[0] == '$')
+            {
+                /// Parse `$<n>` (1-based). A non-digit makes it a plain identifier,
+                /// not a placeholder; bail out early once the value runs past the
+                /// argument count so a huge index cannot overflow.
+                size_t index = 0;
+                bool is_placeholder = true;
+                for (size_t i = 1; i < text.size(); ++i)
+                {
+                    if (text[i] < '0' || text[i] > '9' || index > arguments.size())
+                    {
+                        is_placeholder = false;
+                        break;
+                    }
+                    index = index * 10 + static_cast<size_t>(text[i] - '0');
+                }
+                if (is_placeholder && index >= 1 && index <= arguments.size())
+                {
+                    result += arguments[index - 1];
+                    continue;
+                }
+            }
+            result.append(token.begin, token.size());
+        }
+        return result;
     }
 
 };
