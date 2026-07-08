@@ -18,6 +18,7 @@
 #include <Interpreters/TemporaryDataOnDisk.h>
 #include <Parsers/Lexer.h>
 #include <Parsers/QueryParameterVisitor.h>
+#include <Common/SQLDefinedHandlers/SQLDefinedHandler.h>
 #include <Interpreters/executeQuery.h>
 #include <Interpreters/Session.h>
 #include <Processors/Port.h>
@@ -240,6 +241,12 @@ void HTTPHandler::processQuery(
 
     auto context = session->makeQueryContext();
 
+    /// Expose the HTTP request URL and the SQL-defined handler name (if any) to the query
+    /// via `currentRequestURL()` / `currentHandler()` and the query_log.
+    context->setHTTPRequestURL(request.getURI());
+    if (!introspection_handler_name.empty())
+        context->setHTTPHandlerName(introspection_handler_name);
+
     auto roles = params.getAll("role");
     if (!roles.empty())
         context->setCurrentRoles(roles);
@@ -252,7 +259,7 @@ void HTTPHandler::processQuery(
     if (!default_format.empty())
         context->setDefaultFormat(default_format);
 
-    /// Anything else beside HTTP POST should be readonly queries.
+    /// Mutating HTTP methods (POST, PUT, DELETE) may run modifying queries; other methods imply readonly.
     setReadOnlyIfHTTPMethodIdempotent(context, request.getMethod());
 
     /// Set the query id supplied by the user, if any, and also update the OpenTelemetry fields.
@@ -995,6 +1002,27 @@ std::string PredefinedQueryHandler::getQuery(HTTPServerRequest & request, HTMLFo
     }
 
     return predefined_query;
+}
+
+SQLDefinedQueryHandler::SQLDefinedQueryHandler(
+    IServer & server_,
+    const HTTPHandlerConnectionConfig & connection_config,
+    const SQLDefinedHandler & handler)
+    : PredefinedQueryHandler(
+        server_,
+        connection_config,
+        handler.receive_params,
+        handler.query,
+        handler.url_match_type == SQLDefinedHandler::URLMatchType::Regexp ? handler.url_regex : CompiledRegexPtr{},
+        {},
+        std::nullopt)
+{
+    setIntrospectionHandlerName(handler.name);
+}
+
+std::string SQLDefinedQueryHandler::getQuery(HTTPServerRequest & request, HTMLForm & params, ContextMutablePtr context)
+{
+    return PredefinedQueryHandler::getQuery(request, params, context) + "\n";
 }
 
 HTTPRequestHandlerFactoryPtr createDynamicHandlerFactory(IServer & server,
