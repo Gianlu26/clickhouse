@@ -1,6 +1,5 @@
 -- Tags: no-fasttest
 -- no-fasttest: Arrow and ORC formats are not available in fasttest builds
-
 -- Reading a flattened Tuple subcolumn (e.g. `s.v`) from an Arrow/ArrowStream/ORC file whose
 -- column is a nullable struct must return the nested data, not column defaults.
 -- Regression for https://github.com/ClickHouse/ClickHouse/issues/109726 (caused by #101272).
