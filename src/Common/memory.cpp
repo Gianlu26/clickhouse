@@ -52,12 +52,12 @@ void memoryGuardRemove(void *addr, size_t len)
     if (supports_guard_pages)
     {
         if (madvise(addr, len, MADV_GUARD_REMOVE))
-            throw DB::ErrnoException(DB::ErrorCodes::SYSTEM_ERROR, "Cannot madvise(MADV_GUARD_INSTALL)");
+            throw DB::ErrnoException(DB::ErrorCodes::SYSTEM_ERROR, "Cannot madvise(MADV_GUARD_REMOVE)");
     }
     else
 #endif
     {
         if (mprotect(addr, len, PROT_READ|PROT_WRITE))
-            throw DB::ErrnoException(DB::ErrorCodes::SYSTEM_ERROR, "Cannot mprotect(PROT_NONE)");
+            throw DB::ErrnoException(DB::ErrorCodes::SYSTEM_ERROR, "Cannot mprotect(PROT_READ|PROT_WRITE)");
     }
 }

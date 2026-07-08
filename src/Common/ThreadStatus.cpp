@@ -20,6 +20,11 @@
 #include <csignal>
 #include <sys/mman.h>
 
+/// Required for older Darwin builds, that lack definition of MAP_ANONYMOUS
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
 
 namespace DB
 {
@@ -61,12 +66,28 @@ struct ThreadStack
     ThreadStack()
     {
         auto page_size = getPageSize();
-        data = aligned_alloc(page_size, getSize());
-        if (!data)
-            throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate ThreadStack");
-
         if constexpr (guardPagesEnabled())
         {
+            /// Map the guarded stack as its own anonymous region rather than
+            /// aligned_alloc()+mprotect() on the shared malloc arena. An mprotect(PROT_NONE)
+            /// guard splits the arena's VMA, and restoring the page at ~ThreadStack() can fail
+            /// with ENOMEM once vm.max_map_count is reached; a destructor must not throw.
+            /// munmap() of the whole region does not grow the VMA count, so teardown cannot fail.
+            /// aligned_alloc()/free() is charged to the memory tracker automatically via the
+            /// jemalloc interceptors in malloc.cpp; the raw mmap()/munmap() here bypasses them, so
+            /// account for the mapping explicitly to keep one alt-signal stack per thread visible
+            /// in MemoryTracking and memory sampling.
+            auto trace = CurrentMemoryTracker::allocNoThrow(getSize());
+
+            data = ::mmap(nullptr, getSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (data == MAP_FAILED)
+            {
+                data = nullptr;
+                [[maybe_unused]] auto rollback = CurrentMemoryTracker::free(getSize());
+                throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot mmap ThreadStack");
+            }
+            trace.onAlloc(data, getSize());
+
             try
             {
                 /// Since the stack grows downward, we need to protect the first page
@@ -74,15 +95,49 @@ struct ThreadStack
             }
             catch (...)
             {
-                free(data);
+                ::munmap(data, getSize());
+                auto free_trace = CurrentMemoryTracker::free(getSize());
+                free_trace.onFree(data, getSize());
                 throw;
             }
+        }
+        else
+        {
+            data = aligned_alloc(page_size, getSize());
+            if (!data)
+                throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate ThreadStack");
         }
     }
     ~ThreadStack()
     {
         if constexpr (guardPagesEnabled())
-            memoryGuardRemove(data, getPageSize());
+        {
+            /// This region is registered as the thread's alternative signal stack (sigaltstack)
+            /// in ThreadStatus(). Disable it before unmapping, otherwise SIGSEGV stays SA_ONSTACK
+            /// with ss_sp pointing at freed, unmapped memory: a late fault during thread teardown
+            /// would then recurse into an invalid alt stack and lose the crash report or fault
+            /// again while handling the first fault. If SS_DISABLE fails, keep the mapping (leak
+            /// and log) rather than leave an armed alt stack pointing at unmapped memory.
+            stack_t disable_altstack{};
+            disable_altstack.ss_flags = SS_DISABLE;
+            if (0 != sigaltstack(&disable_altstack, nullptr))
+            {
+                LOG_ERROR(
+                    getLogger("ThreadStatus"),
+                    "Cannot disable alternative signal stack before unmapping it, leaking the mapping: {}",
+                    errnoToString());
+                return;
+            }
+
+            /// The guarded stack (including its guard page) was mmap()'d as one region; a single
+            /// munmap() lifts the guard and frees it at once. munmap() of the whole mapping does
+            /// not grow the VMA count, so it cannot fail with ENOMEM the way mprotect() could.
+            ::munmap(data, getSize());
+            /// Balance the explicit allocNoThrow() in the ctor (raw munmap bypasses the tracker).
+            auto trace = CurrentMemoryTracker::free(getSize());
+            trace.onFree(data, getSize());
+            return;
+        }
 
         free(data);
     }
