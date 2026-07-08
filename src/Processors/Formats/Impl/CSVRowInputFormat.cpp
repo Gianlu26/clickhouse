@@ -412,13 +412,34 @@ bool CSVFormatReader::readField(
     return readFieldImpl(*buf, column, type, serialization);
 }
 
+/// A Tuple serialized into separate CSV columns can start with a NULL element (`\N`),
+/// e.g. `\N,1` for `Tuple(Nullable(Int32), Int32)`. That leading `\N` is one element's
+/// NULL, not the whole Tuple being NULL. Only a bare `\N` at the end of the record means
+/// the whole Tuple is NULL. Distinguish the two by the character right after `\N`: the
+/// tuple delimiter means it is the first element, a record terminator (or eof) means the
+/// whole Tuple.
+static bool startsWithNullElementOfSeparateTuple(ReadBuffer & istr, const FormatSettings & format_settings)
+{
+    const String & null_representation = format_settings.csv.null_representation;
+    if (null_representation.empty())
+        return false;
+
+    auto * peekable = dynamic_cast<PeekableReadBuffer *>(&istr);
+    if (!peekable)
+        return false;
+
+    PeekableReadBufferCheckpoint checkpoint(*peekable, /*auto_rollback=*/true);
+    if (!checkString(null_representation, *peekable))
+        return false;
+    return !peekable->eof() && *peekable->position() == format_settings.csv.tuple_delimiter;
+}
+
 bool CSVFormatReader::readFieldImpl(ReadBuffer & istr, DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization)
 {
-    /// A Tuple serialized into separate CSV columns can start with a NULL element (\N),
-    /// which is not the same as the whole Tuple being NULL. Let SerializationTuple handle
-    /// null_as_default per element instead of matching the leading \N as a whole-column NULL.
+    const bool is_separate_tuple = isTuple(type) && format_settings.csv.deserialize_separate_columns_into_tuple;
+
     if (format_settings.null_as_default && !isNullableOrLowCardinalityNullable(type)
-        && !(isTuple(type) && format_settings.csv.deserialize_separate_columns_into_tuple))
+        && !(is_separate_tuple && startsWithNullElementOfSeparateTuple(istr, format_settings)))
     {
         /// If value is null but type is not nullable then use default value instead.
         return SerializationNullable::deserializeNullAsDefaultOrNestedTextCSV(column, istr, format_settings, serialization);
