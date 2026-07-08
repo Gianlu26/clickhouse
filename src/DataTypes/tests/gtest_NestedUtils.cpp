@@ -46,11 +46,14 @@ GTEST_TEST(NestedUtils, collect)
     ASSERT_EQ(Nested::collect(source_columns).toString(), columns_with_nested.toString());
 }
 
-/// Extracting a flattened subcolumn from a Nullable(Tuple(...)) parent must preserve nullability
-/// in the RESULT TYPE regardless of the current null map contents. In particular, an EMPTY sample
-/// block (no rows, so no nulls) is used for schema planning (e.g. StorageHive::read); the flattened
-/// subcolumn type must stay Nullable there, matching direct-subcolumn semantics and blocks that do
-/// carry nulls. Regression for PR #109741 (bot review on the #109726/#101272 fix).
+/// Extracting a flattened subcolumn from a Nullable(Tuple(...)) parent must produce a schema-driven
+/// RESULT TYPE, independent of the current null map contents. In particular, an EMPTY sample block
+/// (no rows, so no nulls) is used for schema planning (e.g. StorageHive::read); the flattened
+/// subcolumn type must match a data block that carries nulls. The type also follows the extracted
+/// subcolumn nullable policy (`allow_nullable_tuple_in_extracted_subcolumns`): scalar leaves are
+/// always Nullable, but a Tuple-valued element stays plain `Tuple(...)` when the setting is off (the
+/// gtest has no global context, so the setting reads as its default off). Regression for PR #109741
+/// (bot review on the #109726/#101272 fix).
 GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlock)
 {
     DataTypePtr uint_type = std::make_shared<DataTypeUInt32>();
@@ -69,7 +72,13 @@ GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlo
 
     NestedColumnExtractHelper extractor(block, /*case_insentive_=*/false);
 
-    /// Deep flattened subcolumn t.a.x must be Nullable(UInt32), not UInt32.
+    /// The Tuple-valued element t.a must stay plain Tuple(...) with the setting off, but the parent
+    /// null must be pushed down so its scalar leaves are Nullable (direct-subcolumn semantics).
+    auto col_a = extractor.extractColumn("t.a");
+    ASSERT_TRUE(col_a.has_value());
+    ASSERT_EQ(col_a->type->getName(), "Tuple(x Nullable(UInt32), y Nullable(String))");
+
+    /// Deep flattened scalar leaf t.a.x must be Nullable(UInt32), not UInt32.
     auto col_ax = extractor.extractColumn("t.a.x");
     ASSERT_TRUE(col_ax.has_value());
     ASSERT_EQ(col_ax->type->getName(), "Nullable(UInt32)");
@@ -79,7 +88,7 @@ GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlo
     ASSERT_TRUE(col_ay.has_value());
     ASSERT_EQ(col_ay->type->getName(), "Nullable(String)");
 
-    /// Top-level leaf t.b must be Nullable(String).
+    /// Top-level scalar leaf t.b must be Nullable(String).
     auto col_b = extractor.extractColumn("t.b");
     ASSERT_TRUE(col_b.has_value());
     ASSERT_EQ(col_b->type->getName(), "Nullable(String)");

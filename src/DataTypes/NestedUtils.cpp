@@ -10,6 +10,7 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/NestedUtils.h>
+#include <DataTypes/NullableUtils.h>
 #include <DataTypes/DataTypeNested.h>
 
 #include <Columns/ColumnArray.h>
@@ -125,6 +126,79 @@ std::string extractTableName(const std::string & nested_name)
 }
 
 
+/// Distributes a parent struct null map onto one Tuple element, returning the rewritten
+/// (column, type) for that element. The rewrite is schema-driven (the result TYPE depends only on
+/// the element's declared type + the `allow_nullable_tuple_in_extracted_subcolumns` setting, never
+/// on the current null map contents), so an empty sample block (used for schema planning, e.g.
+/// `StorageHive::read`) plans the same types as a data block that carries nulls.
+///
+/// - Element already `Nullable(T)`: merge the parent null map into the element null map.
+/// - Element for which `canExtractedSubcolumnsBeInsideNullable` holds (any scalar, or a Tuple when
+///   the setting is on): wrap into `Nullable(...)` carrying the parent null map.
+/// - A Tuple element with the setting off: keep the plain `Tuple(...)` type (per the extracted
+///   subcolumn nullable policy) but recurse so the parent null is pushed DOWN into the tuple's own
+///   scalar leaves — matching direct subcolumn semantics where `t.a` is `Tuple(...)` yet `t.a.x` is
+///   `Nullable(UInt32)`.
+/// - Other types that cannot represent NULL (Array, Map): keep the type and replace values at null
+///   positions with type defaults (only touched when there are actual nulls).
+static std::pair<ColumnPtr, DataTypePtr> distributeParentNullMapToElement(
+    const ColumnPtr & elem_col,
+    const DataTypePtr & elem_type,
+    const ColumnPtr & parent_null_map_ptr,
+    bool parent_has_nulls)
+{
+    if (elem_type->isNullable())
+    {
+        const auto & existing = assert_cast<const ColumnNullable &>(*elem_col);
+        auto merged = ColumnUInt8::create(parent_null_map_ptr->size());
+        const auto & s = assert_cast<const ColumnUInt8 &>(*parent_null_map_ptr).getData();
+        const auto & e = existing.getNullMapData();
+        auto & m = merged->getData();
+        for (size_t j = 0; j < s.size(); ++j)
+            m[j] = s[j] | e[j];
+        return {ColumnNullable::create(existing.getNestedColumnPtr(), std::move(merged)), elem_type};
+    }
+
+    if (canExtractedSubcolumnsBeInsideNullable(elem_type))
+        return {ColumnNullable::create(elem_col, parent_null_map_ptr), std::make_shared<DataTypeNullable>(elem_type)};
+
+    /// A Tuple element that must stay plain (setting off): keep the plain Tuple type, but push the
+    /// parent null map into its own scalar leaves so deep subcolumns are still Nullable.
+    if (const auto * elem_tuple_type = typeid_cast<const DataTypeTuple *>(elem_type.get()))
+    {
+        const auto & elem_tuple = assert_cast<const ColumnTuple &>(*elem_col);
+        Columns leaf_cols;
+        DataTypes leaf_types;
+        for (size_t i = 0; i < elem_tuple_type->getElements().size(); ++i)
+        {
+            auto [c, t] = distributeParentNullMapToElement(
+                elem_tuple.getColumnPtr(i), elem_tuple_type->getElement(i), parent_null_map_ptr, parent_has_nulls);
+            leaf_cols.push_back(std::move(c));
+            leaf_types.push_back(std::move(t));
+        }
+        auto plain_type = elem_tuple_type->hasExplicitNames()
+            ? std::make_shared<DataTypeTuple>(std::move(leaf_types), elem_tuple_type->getElementNames())
+            : std::make_shared<DataTypeTuple>(std::move(leaf_types));
+        return {ColumnTuple::create(std::move(leaf_cols)), plain_type};
+    }
+
+    /// Array, Map, etc. — cannot represent NULL. Keep the type; when the parent has nulls, replace
+    /// values at null positions with type defaults (a no-op type-wise, so schema planning is stable).
+    if (!parent_has_nulls)
+        return {elem_col, elem_type};
+
+    const auto & nm = assert_cast<const ColumnUInt8 &>(*parent_null_map_ptr).getData();
+    auto mutable_col = elem_col->cloneEmpty();
+    for (size_t j = 0; j < elem_col->size(); ++j)
+    {
+        if (nm[j])
+            mutable_col->insertDefault();
+        else
+            mutable_col->insertFrom(*elem_col, j);
+    }
+    return {std::move(mutable_col), elem_type};
+}
+
 ColumnWithTypeAndName unwrapNullableTuple(const ColumnWithTypeAndName & column)
 {
     const auto * type_nullable = typeid_cast<const DataTypeNullable *>(column.type.get());
@@ -138,62 +212,19 @@ ColumnWithTypeAndName unwrapNullableTuple(const ColumnWithTypeAndName & column)
     const auto & col_nullable = assert_cast<const ColumnNullable &>(*column.column);
 
     const auto & null_map_data = col_nullable.getNullMapData();
-    /// The result TYPE must be schema-driven (each element wrapped Nullable), independent of
-    /// the current null map contents. Deciding the type from `has_nulls` would make a null-free
-    /// block (in particular an empty sample block, e.g. `StorageHive::read`) plan the subcolumn
-    /// as the bare inner type instead of Nullable, diverging from direct-subcolumn semantics and
-    /// from blocks that do carry nulls. `has_nulls` is used only to skip per-row work below.
     bool has_nulls = !memoryIsZero(null_map_data.data(), 0, null_map_data.size());
 
-    /// Propagate the struct null map to each Tuple element.
+    /// Propagate the struct null map to each Tuple element (schema-driven; see the helper above).
     const auto & inner_tuple = assert_cast<const ColumnTuple &>(col_nullable.getNestedColumn());
     const auto & null_map_ptr = col_nullable.getNullMapColumnPtr();
     Columns new_elements;
     DataTypes new_types;
     for (size_t i = 0; i < tuple_type->getElements().size(); ++i)
     {
-        auto elem_col = inner_tuple.getColumnPtr(i);
-        auto elem_type = tuple_type->getElement(i);
-        if (elem_type->isNullable())
-        {
-            /// Element already Nullable — merge null maps (struct null OR element null).
-            const auto & existing = assert_cast<const ColumnNullable &>(*elem_col);
-            auto merged = ColumnUInt8::create(null_map_ptr->size());
-            const auto & s = assert_cast<const ColumnUInt8 &>(*null_map_ptr).getData();
-            const auto & e = existing.getNullMapData();
-            auto & m = merged->getData();
-            for (size_t j = 0; j < s.size(); ++j)
-                m[j] = s[j] | e[j];
-            new_elements.push_back(ColumnNullable::create(existing.getNestedColumnPtr(), std::move(merged)));
-            new_types.push_back(elem_type);
-        }
-        else if (elem_type->canBeInsideNullable())
-        {
-            new_elements.push_back(ColumnNullable::create(elem_col, null_map_ptr));
-            new_types.push_back(std::make_shared<DataTypeNullable>(elem_type));
-        }
-        else if (!has_nulls)
-        {
-            /// Array, Map, etc. that cannot be Nullable — with no struct nulls the values pass
-            /// through unchanged (the type stays as-is either way).
-            new_elements.push_back(elem_col);
-            new_types.push_back(elem_type);
-        }
-        else
-        {
-            /// Array, Map, etc. — replace values at null positions with type defaults.
-            const auto & nm = col_nullable.getNullMapData();
-            auto mutable_col = elem_col->cloneEmpty();
-            for (size_t j = 0; j < elem_col->size(); ++j)
-            {
-                if (nm[j])
-                    mutable_col->insertDefault();
-                else
-                    mutable_col->insertFrom(*elem_col, j);
-            }
-            new_elements.push_back(std::move(mutable_col));
-            new_types.push_back(elem_type);
-        }
+        auto [c, t] = distributeParentNullMapToElement(
+            inner_tuple.getColumnPtr(i), tuple_type->getElement(i), null_map_ptr, has_nulls);
+        new_elements.push_back(std::move(c));
+        new_types.push_back(std::move(t));
     }
 
     auto result_type = tuple_type->hasExplicitNames() ? std::make_shared<DataTypeTuple>(std::move(new_types), tuple_type->getElementNames())
