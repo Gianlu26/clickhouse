@@ -1,3 +1,5 @@
+#include <Access/Common/AccessFlags.h>
+#include <Access/Common/AccessType.h>
 #include <Core/Settings.h>
 #include <Functions/IFunction.h>
 #include <Functions/FunctionFactory.h>
@@ -33,10 +35,13 @@ public:
     static constexpr auto name = "hasColumnInTable";
     static FunctionPtr create(ContextPtr context_)
     {
-        return std::make_shared<FunctionHasColumnInTable>(context_->getGlobalContext());
+        return std::make_shared<FunctionHasColumnInTable>(context_);
     }
 
-    explicit FunctionHasColumnInTable(ContextPtr global_context_) : WithContext(global_context_)
+    /// Holds the query context for the access check in executeImpl. The check must not run
+    /// against the global context, which has full access by construction.
+    explicit FunctionHasColumnInTable(ContextPtr context_)
+        : WithContext(context_)
     {
     }
 
@@ -113,6 +118,15 @@ ColumnPtr FunctionHasColumnInTable::executeImpl(const ColumnsWithTypeAndName & a
 
     if (table_name.empty())
         throw Exception(ErrorCodes::UNKNOWN_TABLE, "Table name is empty");
+
+    /// Require the caller to hold SHOW_COLUMNS on the named database.table, checked against the
+    /// caller's own rights before anything is resolved. This gates both the local and the remote
+    /// path: without it, an unprivileged user could pass a non-loopback host/IP that resolves to
+    /// this server (not matched by isLocalAddress), route through the remote branch which connects
+    /// as "default", and recover the same column/existence information the local check blocks.
+    /// Checking the raw names first also avoids an existence oracle (denial does not depend on the
+    /// table/database existing). SHOW_COLUMNS is the same grant required by DESCRIBE and SHOW CREATE TABLE.
+    getContext()->checkAccess(AccessType::SHOW_COLUMNS, database_name, table_name);
 
     bool has_column = false;
     bool has_alias_column = false;
