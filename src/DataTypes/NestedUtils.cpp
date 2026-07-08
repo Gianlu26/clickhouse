@@ -651,9 +651,10 @@ bool isSubcolumnOfNested(const String & column_name, const ColumnsDescription & 
 /// element arrives here as `Nullable(Tuple(...))`. The extracted-subcolumn contract keeps a tuple
 /// subcolumn plain `Tuple(...)` (with default tuple values on parent-NULL rows) unless the setting is
 /// on (see 03917/03913 references). Scalars keep their `Nullable(...)` wrapping either way. The
-/// conversion is done by unwrapping the outer `Nullable`: the parent null map is dropped from the
-/// tuple's own representation and the null rows already hold the type defaults produced when the
-/// `ColumnNullable` was built, so `(0,'')` is returned for those rows — matching direct subcolumn
+/// conversion materializes the type defaults on parent-NULL rows before dropping the outer
+/// `Nullable`: `ColumnNullable` does not guarantee that the nested payload under a NULL row holds the
+/// type default (Arrow/ORC/Hive can leave arbitrary child values there), so we use
+/// `getNestedColumnWithDefaultOnNull()` to get `(0,'')` for those rows — matching direct subcolumn
 /// semantics for `t.a` while a deeper `t.a.x` (extracted via a further descent) stays `Nullable`.
 static ColumnWithTypeAndName applyExtractedSubcolumnNullablePolicy(ColumnWithTypeAndName column)
 {
@@ -669,7 +670,7 @@ static ColumnWithTypeAndName applyExtractedSubcolumnNullablePolicy(ColumnWithTyp
         return column;
 
     const auto & col_nullable = assert_cast<const ColumnNullable &>(*column.column);
-    return {col_nullable.getNestedColumnPtr(), nested_type, column.name};
+    return {col_nullable.getNestedColumnWithDefaultOnNull(), nested_type, column.name};
 }
 
 NestedColumnExtractHelper::NestedColumnExtractHelper(const Block & block_, bool case_insentive_)

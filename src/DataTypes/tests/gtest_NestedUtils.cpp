@@ -119,10 +119,15 @@ GTEST_TEST(NestedUtils, extractTupleElementFromNullableTupleWithNullRowGivesDefa
         DataTypes{inner_tuple, string_type}, Strings{"a", "b"});
     DataTypePtr nullable_tuple = std::make_shared<DataTypeNullable>(outer_tuple);
 
-    /// Two rows: (( (10,'aa'), 'B' )) and NULL.
+    /// Two rows: (( (10,'aa'), 'B' )) and a NULL row whose nested payload is NON-default
+    /// ((99,'zz'),'Z'). ColumnNullable does not guarantee the payload under a NULL row is the type
+    /// default, so if the terminal unwrap merely dropped the null map (getNestedColumnPtr) it would
+    /// surface (99,'zz') instead of (0,''). Inserting a real value BEFORE flagging the row null
+    /// reproduces the Arrow/ORC/Hive case: without the default-materializing unwrap this row0/row1
+    /// assertion fails.
     auto column = nullable_tuple->createColumn();
     column->insert(Tuple{Tuple{UInt64(10), String("aa")}, String("B")});
-    column->insertDefault();
+    column->insert(Tuple{Tuple{UInt64(99), String("zz")}, String("Z")});
     assert_cast<ColumnNullable &>(*column).getNullMapData()[1] = 1;
 
     Block block;
