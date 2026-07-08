@@ -20,11 +20,25 @@ using PartitionIdToMaxBlockPtr = std::shared_ptr<const PartitionIdToMaxBlock>;
 /// Returns at most one patch of type Merge and at most one patch of type Join.
 PatchParts getPatchesForPart(const MergeTreePartInfo & source_part, const DataPartPtr & patch_part);
 
-/// Returns metadata snapshot of patch part that contains the following columns.
-StorageMetadataPtr getPatchPartMetadata(Block sample_block, ContextPtr local_context);
-StorageMetadataPtr getPatchPartMetadata(ColumnsDescription patch_part_desc, ContextPtr local_context);
+/// Returns metadata snapshot of a legacy (v1) patch part.
+/// Sort key is `(_part, _part_offset)`.
+StorageMetadataPtr getPatchPartMetadataV1(Block sample_block, ContextPtr local_context);
+StorageMetadataPtr getPatchPartMetadataV1(ColumnsDescription patch_part_desc, ContextPtr local_context);
 
-/// Returns system columns which are common for all patch parts.
+/// Returns metadata snapshot of a v2 patch part.
+/// Sort key is `(<sorting_key>..., _block_number, _block_offset)`.
+StorageMetadataPtr getPatchPartMetadataV2(Block sample_block, const KeyDescription & sorting_key, ContextPtr local_context);
+StorageMetadataPtr getPatchPartMetadataV2(ColumnsDescription patch_part_desc, const KeyDescription & sorting_key, ContextPtr local_context);
+StorageMetadataPtr getPatchPartMetadataV2(ColumnsDescription patch_part_desc, const String & sorting_key_str, ContextPtr local_context);
+
+/// Returns the sorting key expression list of the patch part, excluding the trailing identity columns.
+ASTPtr getTableSortingKeyExpressionFromPatch(const KeyDescription & patch_sorting_key);
+
+/// Builds the effective sorting key for applying a v2 patch part: the longest common prefix
+/// of the patch part's sorting key and the table's current sorting key.
+std::shared_ptr<const KeyDescription> getEffectivePatchSortingKey(const KeyDescription & patch_sorting_key, const StorageMetadataPtr & storage_metadata);
+
+/// Returns system columns which are common for all v1 patch parts.
 const NamesAndTypesList & getPatchPartKeyColumns();
 const NamesAndTypesList & getPatchPartSystemColumns();
 bool isPatchPartSystemColumn(const String & column_name);
@@ -39,7 +53,7 @@ std::pair<UInt64, UInt64> getPartNameOffsetRange(
     UInt64 part_offset_begin, UInt64 part_offset_end);
 
 /// Returns virtual columns that should be read from the regular part to apply the patch.
-Names getVirtualsRequiredForPatch(const PatchPartInfoForReader & patch);
+Names getKeyColumnsRequiredForPatch(const PatchPartInfoForReader & patch);
 
 /// Partition id of patch part is 'patch-<hash of column names in patch part>-<original_partition_id>.
 /// Functions below help to check and extract original_partition_id from partition id of patch part.

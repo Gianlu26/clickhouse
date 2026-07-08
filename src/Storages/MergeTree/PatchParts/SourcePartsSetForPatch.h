@@ -8,6 +8,7 @@ namespace DB
 
 class ReadBuffer;
 class WriteBuffer;
+struct KeyDescription;
 
 /** A helper index of source parts for which updated data is stored in the patch part.
   * It is used to get patches for the regular parts.
@@ -15,10 +16,17 @@ class WriteBuffer;
 class SourcePartsSetForPatch
 {
 public:
-    static constexpr UInt8 VERSION = 0;
+    /// On-disk format version of the patch part.
+    ///  0 = legacy v1 (sorted by `_part, _part_offset`, applied with `Merge` or `Join` mode).
+    ///  1 = v2 (sorted by `sorting_key..., _block_number, _block_offset`, applied with `MergeOnKey`).
+    static constexpr UInt8 V1_FORMAT_VERSION = 0;
+    static constexpr UInt8 V2_FORMAT_VERSION = 1;
+    static constexpr UInt8 MAX_SUPPORTED_FORMAT_VERSION = V2_FORMAT_VERSION;
+
     static constexpr auto FILENAME = "source_parts.dat";
 
     SourcePartsSetForPatch() = default;
+    SourcePartsSetForPatch(UInt8 format_version_, String sorting_key_desc_);
 
     bool empty() const { return min_max_versions_by_part.empty(); }
     UInt64 getMinDataVersion() const { return min_data_version; }
@@ -27,10 +35,28 @@ public:
     UInt64 getMinDataVersion(const String & part_name) const { return min_max_versions_by_part.at(part_name).first; }
     UInt64 getMaxDataVersion(const String & part_name) const { return min_max_versions_by_part.at(part_name).second; }
 
-    void addSourcePart(const String & name, UInt64 data_version);
-    PatchParts getPatchParts(const MergeTreePartInfo & original_part, const DataPartPtr & patch_part) const;
+    UInt8 getFormatVersion() const { return format_version; }
 
-    static SourcePartsSetForPatch build(const Block & block, UInt64 data_version);
+    /// The table's sorting key the v2 patch was written with, as a one-line formatted text.
+    const String & getSortingKeyDesc() const { return sorting_key_desc; }
+
+    /// Returns a set with the same format version and sorting key but without source parts.
+    SourcePartsSetForPatch cloneEmpty() const { return SourcePartsSetForPatch(format_version, sorting_key_desc); }
+
+    void addSourcePart(const String & name, UInt64 data_version);
+
+    /// `effective_sorting_key` is the effective sort-key prefix for `MergeOnKey` patches
+    PatchParts getPatchParts(
+        const MergeTreePartInfo & original_part,
+        const DataPartPtr & patch_part,
+        std::shared_ptr<const KeyDescription> effective_sorting_key) const;
+
+    static SourcePartsSetForPatch build(
+        const Block & block,
+        UInt64 data_version,
+        UInt8 format_version,
+        String sorting_key_desc);
+
     static SourcePartsSetForPatch merge(const DataPartsVector & source_parts);
 
     void writeBinary(WriteBuffer & out) const;
@@ -49,10 +75,16 @@ private:
 
     UInt64 min_data_version = 0;
     UInt64 max_data_version = 0;
+    UInt8 format_version = V1_FORMAT_VERSION;
+    /// One-line text of the sorting key the v2 patch was written with.
+    String sorting_key_desc;
 };
 
 /// Returns set with source parts with _part column from block and data_version.
 /// Updates _data_version in block with const value (data_version).
-SourcePartsSetForPatch buildSourceSetForPatch(Block & block, UInt64 data_version);
+SourcePartsSetForPatch buildSourceSetForPatch(
+    Block & block,
+    UInt64 data_version,
+    const PatchPartMetadata & patch_metadata);
 
 }

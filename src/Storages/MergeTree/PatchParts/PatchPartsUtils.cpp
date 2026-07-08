@@ -1,5 +1,6 @@
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MergeTree/IMergeTreeDataPart.h>
+#include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeVirtualColumns.h>
 #include <Storages/MergeTree/IMergeTreeDataPartInfoForReader.h>
 #include <Storages/IndicesDescription.h>
@@ -10,7 +11,13 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTExpressionList.h>
+#include <Interpreters/Context.h>
+#include <Interpreters/ExpressionActions.h>
+#include <Storages/KeyDescription.h>
 #include <base/range.h>
+
+#include <fmt/ranges.h>
 
 namespace DB
 {
@@ -25,7 +32,17 @@ PatchParts getPatchesForPart(const MergeTreePartInfo & source_part, const DataPa
     if (!patch_part->info.isPatch())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected patch part, got: {}", patch_part->name);
 
-    return patch_part->getSourcePartsSet().getPatchParts(source_part, patch_part);
+    std::shared_ptr<const KeyDescription> sorting_key;
+    const auto & source_parts_set = patch_part->getSourcePartsSet();
+
+    if (source_parts_set.getFormatVersion() == SourcePartsSetForPatch::V2_FORMAT_VERSION)
+    {
+        /// The effective key for `MergeOnKey` may be shorter than the key the patch was written
+        /// with if the table's sorting key was changed by ALTER after the patch had been written.
+        sorting_key = patch_part->storage.getPatchPartSortingKey(*patch_part);
+    }
+
+    return source_parts_set.getPatchParts(source_part, patch_part, std::move(sorting_key));
 }
 
 static String getColumnsHash(Names column_names)
@@ -42,6 +59,7 @@ static String getColumnsHash(Names column_names)
 static void addCodecsForPatchSystemColumns(ColumnsDescription & columns_desc)
 {
     /// Apply for these columns the same codecs as for the virtual columns in the original parts.
+    /// `_part_offset` only exists in v1 patches; v2 patches drop it, so the modify is guarded.
     columns_desc.modify(BlockNumberColumn::name, [&](auto & column_desc)
     {
         column_desc.codec = BlockNumberColumn::codec;
@@ -52,29 +70,34 @@ static void addCodecsForPatchSystemColumns(ColumnsDescription & columns_desc)
         column_desc.codec = BlockOffsetColumn::codec;
     });
 
-    columns_desc.modify("_part_offset", [&](auto & column_desc)
+    if (columns_desc.has("_part_offset"))
     {
-        column_desc.codec = BlockOffsetColumn::codec;
-    });
+        columns_desc.modify("_part_offset", [&](auto & column_desc)
+        {
+            column_desc.codec = BlockOffsetColumn::codec;
+        });
+    }
 }
 
-StorageMetadataPtr getPatchPartMetadata(Block sample_block, ContextPtr local_context)
+static void addColumnIfNotExists(ColumnsDescription & columns_desc, const String & name, const DataTypePtr & type)
+{
+    if (!columns_desc.has(name))
+        columns_desc.add(ColumnDescription(name, type));
+}
+
+StorageMetadataPtr getPatchPartMetadataV1(Block sample_block, ContextPtr local_context)
 {
     ColumnsDescription columns_desc(sample_block.getNamesAndTypesList());
-    return getPatchPartMetadata(std::move(columns_desc), local_context);
+    return getPatchPartMetadataV1(std::move(columns_desc), local_context);
 }
 
-StorageMetadataPtr getPatchPartMetadata(ColumnsDescription patch_part_desc, ContextPtr local_context)
+StorageMetadataPtr getPatchPartMetadataV1(ColumnsDescription patch_part_desc, ContextPtr local_context)
 {
     StorageInMemoryMetadata part_metadata;
 
     /// Ensure patch part system columns are present.
-    /// They may be missing when creating empty coverage parts
-    /// (e.g. DROP PART for a patch part), because createEmptyPart
-    /// only includes data columns from table metadata.
     for (const auto & col : getPatchPartSystemColumns())
-        if (!patch_part_desc.has(col.name))
-            patch_part_desc.add(ColumnDescription(col.name, col.type));
+        addColumnIfNotExists(patch_part_desc, col.name, col.type);
 
     /// Use hash of column names to put patch parts with different structure to different partitions.
     auto part_identifier = make_intrusive<ASTIdentifier>("_part");
@@ -104,6 +127,120 @@ StorageMetadataPtr getPatchPartMetadata(ColumnsDescription patch_part_desc, Cont
     part_metadata.setColumns(std::move(patch_part_desc));
 
     return std::make_shared<StorageInMemoryMetadata>(std::move(part_metadata));
+}
+
+StorageMetadataPtr getPatchPartMetadataV2(ColumnsDescription patch_part_desc, const KeyDescription & sorting_key, ContextPtr local_context)
+{
+    StorageInMemoryMetadata part_metadata;
+
+    /// Keep `_part` on disk — it's an argument of the partition expression and the sink's header must
+    /// match the mutation pipeline, which always emits it. Drop `_part_offset` — v1's tie-breaker, dead
+    /// weight for v2. Ensure identity + version columns are present (may be missing for `createEmptyPart`).
+    addColumnIfNotExists(patch_part_desc, "_part", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()));
+    addColumnIfNotExists(patch_part_desc, BlockNumberColumn::name, BlockNumberColumn::type);
+    addColumnIfNotExists(patch_part_desc, BlockOffsetColumn::name, BlockOffsetColumn::type);
+    addColumnIfNotExists(patch_part_desc, PartDataVersionColumn::name, PartDataVersionColumn::type);
+
+    /// Partition id: `__patchPartitionID(_part, hash(...))`.
+    auto part_identifier = make_intrusive<ASTIdentifier>("_part");
+    const auto sorting_key_expr_list = sorting_key.getOriginalExpressionList();
+
+    Names names_for_hash = patch_part_desc.getNamesOfPhysical();
+    names_for_hash.emplace_back(sorting_key_expr_list ? sorting_key_expr_list->formatWithSecretsOneLine() : "");
+    auto columns_hash = getColumnsHash(std::move(names_for_hash));
+    auto hash_literal = make_intrusive<ASTLiteral>(std::move(columns_hash));
+
+    auto partition_by_expression = makeASTFunction("__patchPartitionID", part_identifier, hash_literal);
+    part_metadata.partition_key = KeyDescription::getKeyFromAST(partition_by_expression, patch_part_desc, {}, local_context);
+
+    /// Sorting key: (<sorting_key>, _block_number, _block_offset).
+    auto order_by_expression = makeASTFunction("tuple");
+
+    if (sorting_key_expr_list)
+    {
+        for (const auto & child : sorting_key_expr_list->children)
+            order_by_expression->arguments->children.push_back(child->clone());
+    }
+
+    order_by_expression->arguments->children.push_back(make_intrusive<ASTIdentifier>(BlockNumberColumn::name));
+    order_by_expression->arguments->children.push_back(make_intrusive<ASTIdentifier>(BlockOffsetColumn::name));
+
+    addCodecsForPatchSystemColumns(patch_part_desc);
+
+    part_metadata.sorting_key = KeyDescription::getKeyFromAST(
+        order_by_expression,
+        patch_part_desc,
+        /*virtuals=*/ {},
+        local_context,
+        /*additional_columns=*/ {{BlockNumberColumn::name, BlockNumberColumn::type}, {BlockOffsetColumn::name, BlockOffsetColumn::type}});
+
+    part_metadata.primary_key = part_metadata.sorting_key;
+    part_metadata.primary_key.definition_ast = nullptr;
+
+    part_metadata.setColumns(std::move(patch_part_desc));
+    return std::make_shared<StorageInMemoryMetadata>(std::move(part_metadata));
+}
+
+StorageMetadataPtr getPatchPartMetadataV2(Block sample_block, const KeyDescription & sorting_key, ContextPtr local_context)
+{
+    ColumnsDescription columns_desc(sample_block.getNamesAndTypesList());
+    return getPatchPartMetadataV2(std::move(columns_desc), sorting_key, local_context);
+}
+
+StorageMetadataPtr getPatchPartMetadataV2(ColumnsDescription patch_part_desc, const String & sorting_key_str, ContextPtr local_context)
+{
+    auto sorting_key = KeyDescription::parse(sorting_key_str, patch_part_desc, /*virtuals=*/ {}, local_context, /*allow_order=*/ true);
+    return getPatchPartMetadataV2(std::move(patch_part_desc), sorting_key, local_context);
+}
+
+ASTPtr getTableSortingKeyExpressionFromPatch(const KeyDescription & patch_sorting_key)
+{
+    const auto patch_expr_list = patch_sorting_key.getOriginalExpressionList();
+    chassert(patch_expr_list && patch_expr_list->children.size() >= 2);
+
+    auto table_expr_list = make_intrusive<ASTExpressionList>();
+    table_expr_list->children.reserve(patch_expr_list->children.size() - 2);
+
+    for (size_t i = 0; i < patch_expr_list->children.size() - 2; ++i)
+        table_expr_list->children.push_back(patch_expr_list->children[i]->clone());
+
+    return table_expr_list;
+}
+
+std::shared_ptr<const KeyDescription> getEffectivePatchSortingKey(const KeyDescription & patch_sorting_key, const StorageMetadataPtr & storage_metadata)
+{
+    auto ast_equals = [](const ASTPtr & lhs, const ASTPtr & rhs)
+    {
+        return lhs->formatWithSecretsOneLine() == rhs->formatWithSecretsOneLine();
+    };
+
+    const auto & storage_sorting_key = storage_metadata->getSortingKey();
+    const auto storage_expr_list = storage_sorting_key.getOriginalExpressionList();
+    const auto patch_expr_list = getTableSortingKeyExpressionFromPatch(patch_sorting_key);
+
+    const size_t patch_key_size = patch_expr_list->children.size();
+    const size_t storage_key_size = storage_expr_list ? storage_expr_list->children.size() : 0;
+    const size_t max_prefix_key_size = std::min(patch_key_size, storage_key_size);
+
+    size_t prefix_key_size = 0;
+
+    while (prefix_key_size < max_prefix_key_size && ast_equals(patch_expr_list->children[prefix_key_size], storage_expr_list->children[prefix_key_size]))
+        ++prefix_key_size;
+
+    if (prefix_key_size == storage_key_size)
+        return std::make_shared<const KeyDescription>(storage_sorting_key);
+
+    auto order_by_expression = makeASTFunction("tuple");
+    order_by_expression->arguments = make_intrusive<ASTExpressionList>();
+
+    for (size_t i = 0; i < prefix_key_size; ++i)
+        order_by_expression->arguments->children.push_back(storage_expr_list->children[i]->clone());
+
+    return std::make_shared<const KeyDescription>(KeyDescription::getKeyFromAST(
+        order_by_expression,
+        storage_metadata->getColumns(),
+        storage_metadata->virtuals,
+        Context::getGlobalContextInstance()));
 }
 
 const NamesAndTypesList & getPatchPartKeyColumns()
@@ -199,7 +336,7 @@ std::pair<UInt64, UInt64> getPartNameOffsetRange(
     return {begin, end};
 }
 
-Names getVirtualsRequiredForPatch(const PatchPartInfoForReader & patch)
+Names getKeyColumnsRequiredForPatch(const PatchPartInfoForReader & patch)
 {
     Names columns;
     switch (patch.mode)
@@ -209,6 +346,12 @@ Names getVirtualsRequiredForPatch(const PatchPartInfoForReader & patch)
             break;
         case PatchMode::Join:
             columns = {BlockNumberColumn::name, BlockOffsetColumn::name};
+            break;
+        case PatchMode::MergeOnKey:
+            chassert(patch.sorting_key && patch.sorting_key->expression);
+            columns = patch.sorting_key->expression->getRequiredColumns();
+            columns.emplace_back(BlockNumberColumn::name);
+            columns.emplace_back(BlockOffsetColumn::name);
             break;
     }
 

@@ -860,6 +860,22 @@ Minimal amount of data parts which merge selector can pick to merge at once
     DECLARE(Bool, apply_patches_on_merge, true, R"(
 If true patch parts are applied on merges
 )", 0) \
+    DECLARE(MergeTreePatchPartsVersion, patch_parts_version, "v2", R"(
+On-disk serialization version for patch parts produced by lightweight UPDATE queries.
+
+Possible values:
+- `v1` - legacy format: patch parts contain `_part, _part_offset` system columns and are sorted by
+  `(_part, _part_offset)`; applied via `PatchMode::Merge` / `PatchMode::Join`.
+- `v2` - patch parts carry the main table's sort-key columns instead of `_part, _part_offset`, are
+  sorted by `(sorting_key_columns..., _block_number, _block_offset)` and applied with a single
+  streaming `MergeOnKey` pass. Memory usage during apply is bounded by the largest equal-sort-key
+  run instead of the whole patch size.
+
+Old-format patches on disk remain readable regardless of this setting. During a rolling upgrade
+from a version that does not recognise the v2 format, keep `v1` (either via this setting or via
+the `compatibility` setting) until every replica has been upgraded; otherwise upgraded replicas
+may write v2 patch parts that not yet upgraded replicas cannot read.
+)", 0) \
     \
     DECLARE(UInt64, max_uncompressed_bytes_in_patches, 30ULL * 1024 * 1024 * 1024, R"(
 The maximum uncompressed size of data in all patch parts in bytes.
