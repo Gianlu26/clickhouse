@@ -1,0 +1,101 @@
+-- throw: out-of-range numeric casts must raise VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE
+-- throw: float extremes (huge / Inf / NaN) must raise a clean error, not narrow to garbage
+-- throw: in-range numeric casts must still succeed
+2023-11-14 22:13:20
+2024-10-04
+2024-10-04
+-- saturate: out-of-range numeric casts must clamp to the boundary
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+1970-01-01 00:00:00
+2106-02-07
+1970-01-01
+2299-12-31
+-- saturate: sources above INT64_MAX / float extremes must clamp to the max, not wrap negative
+999:59:59
+999:59:59
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+2106-02-07
+2299-12-31
+2299-12-31
+3599999
+-3599999
+3599999
+3599999
+3599999
+-3599999
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+1970-01-01 00:00:00
+999:59:59
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+-999:59:59
+1970-01-01 00:00:00
+-- saturate: NaN must clamp to the minimum for every target, not fall through to a narrowing cast
+1970-01-01
+1970-01-01
+1900-01-01
+-999:59:59
+-- ignore (default): out-of-range numeric casts keep the legacy behavior
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+2106-02-07
+2299-12-31
+-- ignore: sources above INT64_MAX / float extremes must also clamp, not wrap negative
+999:59:59
+2106-02-07 06:28:15
+-- ignore: narrow signed Int32 -> Time must clamp too, not store the raw out-of-range value
+3599999
+-3599999
+-- ignore: UInt32 and wide integer types -> DateTime/Time must clamp too, not truncate on the generic path
+3599999
+3599999
+2106-02-07 06:28:15
+2106-02-07 06:28:15
+-- ignore: NaN -> Date must clamp to the minimum, not fall through to a narrowing cast
+1970-01-01
+1900-01-01
+1970-01-01 00:00:00
+-999:59:59
+-- throw: out-of-range numeric VALUES expression must raise
+-- saturate: out-of-range numeric VALUES expression must clamp to the boundary
+-3599999
+3599999
+0
+4294967295
+-- ignore: out-of-range numeric VALUES expression must clamp too, not store the raw value
+-3599999
+3599999
+0
+4294967295
+-- in-range numeric VALUES expression is unchanged in all modes
+-3600
+3600
+-- throw: out-of-range Date / Date32 VALUES expression must raise
+-- saturate: out-of-range Date / Date32 VALUES expression must clamp to the boundary
+2106-02-07
+1900-01-01
+2299-12-31
+-- ignore: out-of-range Date / Date32 VALUES expression must clamp too
+2106-02-07
+1900-01-01
+2299-12-31
+-- saturate: Float64 and wide-integer VALUES expressions clamp for every target
+2106-02-07	2299-12-31	2106-02-07 06:28:15	999:59:59
+2106-02-07	2299-12-31	2106-02-07 06:28:15	999:59:59
+-- VALUES coercion agrees with CAST across the Date day-number / timestamp boundary (saturate)
+VALUES	1970-01-01
+VALUES	1970-01-02
+VALUES	2106-02-07
+VALUES	2149-06-06
+CAST  	1970-01-01
+CAST  	1970-01-02
+CAST  	2106-02-07
+CAST  	2149-06-06
+-- ignore (default): out-of-range numeric partition literal must be rejected, not silently clamped
+1
+3

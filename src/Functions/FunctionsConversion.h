@@ -76,6 +76,8 @@
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/assert_cast.h>
 #include <Common/quoteString.h>
+#include <base/int8_to_string.h>
+#include <base/wide_integer_to_string.h>
 
 
 namespace DB
@@ -156,6 +158,40 @@ struct FunctionConvertSettings
 
 namespace detail
 {
+
+/// Format the rejected source value for an out-of-range exception message.
+/// Floating sources are widened to double (never narrowed to an integer): narrowing a huge,
+/// Inf or NaN float to an integer is undefined behavior, and the newly-reachable throw paths
+/// for numeric -> Date/Date32 casts hit exactly those inputs. Integral sources keep their own
+/// type (wide ints and Int8 have fmt formatters), so the message shows the real value.
+template <typename FromType>
+static auto formatOutOfBoundsValue(const FromType & from)
+{
+    if constexpr (is_floating_point<FromType>)
+        return static_cast<double>(from);
+    else
+        return from;
+}
+
+/// Saturate a numeric source into the [min_bound, max_bound] second-range of a Date/DateTime/Time
+/// target and return it as a time_t. The comparisons use accurate::greaterOp/lessOp so a source
+/// wider or of different signedness than time_t (UInt64/UInt128/UInt256 above INT64_MAX, huge or
+/// infinite floats) is compared at full precision. The narrowing static_cast<time_t> only runs
+/// once `from` is proven to be inside the bounds, so it never wraps (unsigned > INT64_MAX),
+/// truncates (wide int) or hits undefined behavior (float out of time_t range). NaN is treated as
+/// below the range (callers reach saturation only in non-throw modes; throw guards NaN earlier).
+template <typename FromType>
+static time_t saturateToRange(const FromType & from, time_t min_bound, time_t max_bound)
+{
+    if constexpr (is_floating_point<FromType>)
+        if (isNaN(from))
+            return min_bound;
+    if (accurate::greaterOp(from, max_bound))
+        return max_bound;
+    if (accurate::lessOp(from, min_bound))
+        return min_bound;
+    return static_cast<time_t>(from);
+}
 
 /** Type conversion functions.
   * toType - conversion in "natural way";
@@ -301,17 +337,29 @@ struct ToDateTransformFromSecondsOrDays
     static NO_SANITIZE_UNDEFINED UInt16 execute(const FromType & from, const DateLUTImpl & time_zone)
     {
         constexpr bool overflow_throw = date_time_overflow_behavior == FormatSettings::DateTimeOverflowBehavior::Throw;
+        /// NaN is false for every range comparison below, so without this guard it reaches the final
+        /// static_cast<UInt16>(from) (undefined behavior). Throw mode raises; saturate/ignore clamp to
+        /// the minimum (1970-01-01), matching the sibling Date32/DateTime/Time paths.
+        if constexpr (is_floating_point<FromType>)
+            if (isNaN(from)) [[unlikely]]
+            {
+                if constexpr (overflow_throw)
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Value {} is out of bounds of type Date", formatOutOfBoundsValue(from));
+                return 0;
+            }
         if constexpr (overflow_throw && std::numeric_limits<FromType>::max() > MAX_DATETIME_TIMESTAMP)
         {
-            if (from > MAX_DATETIME_TIMESTAMP) [[unlikely]]
-                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Value {} is out of bounds of type Date", static_cast<Int64>(from));
+            /// Compare in the double domain: MAX_DATETIME_TIMESTAMP is exact as double but rounds when a
+            /// float FromType forces the constant into the float domain (-Wimplicit-const-int-float-conversion).
+            if (static_cast<double>(from) > static_cast<double>(MAX_DATETIME_TIMESTAMP)) [[unlikely]]
+                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Value {} is out of bounds of type Date", formatOutOfBoundsValue(from));
         }
 
         if constexpr (is_signed_v<FromType>)
             if (from < 0)
             {
                 if constexpr (overflow_throw)
-                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Value {} is out of bounds of type Date", static_cast<Int64>(from));
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Value {} is out of bounds of type Date", formatOutOfBoundsValue(from));
                 else
                     return 0;
             }
@@ -320,7 +368,9 @@ struct ToDateTransformFromSecondsOrDays
         /// otherwise treat it as unix timestamp. This is a bit weird, but we leave this behavior.
         if constexpr (std::numeric_limits<FromType>::max() > DATE_LUT_MAX_DAY_NUM)
             if (from > DATE_LUT_MAX_DAY_NUM) [[unlikely]]
-                return static_cast<UInt16>(time_zone.toDayNum(std::min(static_cast<time_t>(from), MAX_DATETIME_TIMESTAMP)));
+                /// Clamp before narrowing: static_cast<time_t>(from) would wrap/truncate for an unsigned
+                /// or wide source above INT64_MAX, so the min() no longer clamps to the maximum timestamp.
+                return static_cast<UInt16>(time_zone.toDayNum(saturateToRange(from, 0, MAX_DATETIME_TIMESTAMP)));
 
         return static_cast<UInt16>(from);
     }
@@ -347,18 +397,22 @@ struct ToDate32TransformFromSecondsOrDays
             if (is_nan || from < daynum_min_offset)
             {
                 if constexpr (overflow_throw)
-                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Date32", static_cast<Int64>(from));
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Date32", formatOutOfBoundsValue(from));
                 return daynum_min_offset;
             }
         }
 
         if constexpr (overflow_throw && std::numeric_limits<FromType>::max() > MAX_DATETIME64_TIMESTAMP)
-            if (from > MAX_DATETIME64_TIMESTAMP) [[unlikely]]
-                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Date32", static_cast<Int64>(from));
+            /// Compare in the double domain: MAX_DATETIME64_TIMESTAMP is exact as double but rounds when a
+            /// float FromType forces the constant into the float domain (-Wimplicit-const-int-float-conversion).
+            if (static_cast<double>(from) > static_cast<double>(MAX_DATETIME64_TIMESTAMP)) [[unlikely]]
+                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Date32", formatOutOfBoundsValue(from));
 
         if constexpr (std::numeric_limits<FromType>::max() >= DATE_LUT_MAX_EXTEND_DAY_NUM)
             if (from >= DATE_LUT_MAX_EXTEND_DAY_NUM)
-                return time_zone.toDayNum(std::min(time_t(Int64(from)), time_t(MAX_DATETIME64_TIMESTAMP)));
+                /// Clamp before narrowing: time_t(Int64(from)) would wrap/truncate for an unsigned or wide
+                /// source above INT64_MAX, so the min() no longer clamps to the maximum timestamp.
+                return time_zone.toDayNum(saturateToRange(from, 0, MAX_DATETIME64_TIMESTAMP));
 
         return static_cast<Int32>(from);
     }
@@ -378,7 +432,9 @@ struct ToDateTimeTransform64
             if (from > MAX_DATETIME_TIMESTAMP) [[unlikely]]
                 throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type DateTime", from);
         }
-        return static_cast<ToType>(std::min(time_t(from), time_t(MAX_DATETIME_TIMESTAMP)));
+        /// Clamp before narrowing: static_cast<time_t>(from) would wrap for an unsigned source above
+        /// INT64_MAX (e.g. UInt64::max -> -1), producing 1970 instead of the saturated maximum.
+        return static_cast<ToType>(saturateToRange(from, 0, MAX_DATETIME_TIMESTAMP));
     }
 };
 
@@ -409,13 +465,20 @@ struct ToDateTimeTransform64Signed
     {
         if constexpr (date_time_overflow_behavior == FormatSettings::DateTimeOverflowBehavior::Throw)
         {
-            if (from < 0 || from > MAX_DATETIME_TIMESTAMP) [[unlikely]]
-                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type DateTime", from);
+            /// NaN passes every range comparison (they are all false for NaN), so guard it explicitly
+            /// before it reaches the narrowing static_cast below, which would be undefined behavior.
+            if constexpr (is_floating_point<FromType>)
+                if (isNaN(from)) [[unlikely]]
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type DateTime", formatOutOfBoundsValue(from));
+            /// Compare in the double domain: MAX_DATETIME_TIMESTAMP is exact as double but rounds when a
+            /// float FromType forces the constant into the float domain (-Wimplicit-const-int-float-conversion).
+            if (from < 0 || static_cast<double>(from) > static_cast<double>(MAX_DATETIME_TIMESTAMP)) [[unlikely]]
+                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type DateTime", formatOutOfBoundsValue(from));
         }
 
-        if (from < 0)
-            return 0;
-        return static_cast<ToType>(std::min(time_t(from), time_t(MAX_DATETIME_TIMESTAMP)));
+        /// Clamp before narrowing: static_cast<time_t>(from) is undefined behavior for a float source
+        /// outside the time_t range (huge or infinite), which the saturate/ignore modes hit here.
+        return static_cast<ToType>(saturateToRange(from, 0, MAX_DATETIME_TIMESTAMP));
     }
 };
 
@@ -473,11 +536,16 @@ struct ToTimeTransform64
     {
         if constexpr (date_time_overflow_behavior == FormatSettings::DateTimeOverflowBehavior::Throw)
         {
-            if (from > MAX_TIME_TIMESTAMP || from < (-1 * MAX_TIME_TIMESTAMP)) [[unlikely]]
+            /// Compare in FromType domain to avoid a sign-compare between an unsigned FromType and the signed
+            /// MAX_TIME_TIMESTAMP; the negative bound only applies to signed sources.
+            if (from > FromType(MAX_TIME_TIMESTAMP)
+                || (is_signed_v<FromType> && from < FromType(-1 * MAX_TIME_TIMESTAMP))) [[unlikely]]
                 throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Time", from);
         }
 
-        return static_cast<ToType>(std::min(time_t(from), time_t(MAX_TIME_TIMESTAMP)));
+        /// Clamp before narrowing: static_cast<time_t>(from) would wrap for an unsigned source above
+        /// INT64_MAX (e.g. UInt64::max -> -1), yielding -00:00:01 instead of the saturated maximum.
+        return static_cast<ToType>(saturateToRange(from, is_signed_v<FromType> ? -MAX_TIME_TIMESTAMP : 0, MAX_TIME_TIMESTAMP));
     }
 };
 
@@ -488,7 +556,14 @@ struct ToTimeTransformSigned
 
     static NO_SANITIZE_UNDEFINED ToType execute(const FromType & from, const DateLUTImpl &)
     {
-        return static_cast<ToType>(from);
+        /// Honour the overflow setting for narrow signed sources too: the previous raw store ignored it,
+        /// so an out-of-range Int32 stayed verbatim while the 64-bit path clamped or threw. The
+        /// numeric_limits guards keep the range comparison out for Int8/Int16, whose values always fit.
+        if constexpr (date_time_overflow_behavior == FormatSettings::DateTimeOverflowBehavior::Throw)
+            if constexpr (std::numeric_limits<FromType>::max() > MAX_TIME_TIMESTAMP)
+                if (from < (-1 * MAX_TIME_TIMESTAMP) || from > MAX_TIME_TIMESTAMP) [[unlikely]]
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Time", from);
+        return static_cast<ToType>(saturateToRange(from, -MAX_TIME_TIMESTAMP, MAX_TIME_TIMESTAMP));
     }
 };
 
@@ -501,13 +576,17 @@ struct ToTimeTransform64Signed
     {
         if constexpr (date_time_overflow_behavior == FormatSettings::DateTimeOverflowBehavior::Throw)
         {
+            /// NaN passes every range comparison (they are all false for NaN), so guard it explicitly
+            /// before it reaches the narrowing static_cast below, which would be undefined behavior.
+            if constexpr (is_floating_point<FromType>)
+                if (isNaN(from)) [[unlikely]]
+                    throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Time", formatOutOfBoundsValue(from));
             if (from < (-1 * MAX_TIME_TIMESTAMP) || from > MAX_TIME_TIMESTAMP) [[unlikely]]
-                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Time", from);
+                throw Exception(ErrorCodes::VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE, "Timestamp value {} is out of bounds of type Time", formatOutOfBoundsValue(from));
         }
-        if (from > 0)
-            return static_cast<ToType>(std::min(time_t(from), time_t(MAX_TIME_TIMESTAMP)));
-        else
-            return static_cast<ToType>(std::max(time_t(from), time_t(-1 * MAX_TIME_TIMESTAMP)));
+        /// Clamp before narrowing: static_cast<time_t>(from) is undefined behavior for a float source
+        /// outside the time_t range (huge or infinite), which the saturate/ignore modes hit here.
+        return static_cast<ToType>(saturateToRange(from, -MAX_TIME_TIMESTAMP, MAX_TIME_TIMESTAMP));
     }
 };
 
@@ -1980,7 +2059,7 @@ struct ConvertImpl
             || std::is_same_v<FromDataType, DataTypeBFloat16>
             ) && std::is_same_v<ToDataType, DataTypeDate>)
         {
-            return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTransformFromSecondsOrDays<typename FromDataType::FieldType, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+            return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTransformFromSecondsOrDays<typename FromDataType::FieldType, date_time_overflow_behavior>, false>::template execute<Additions>(
                 arguments, result_type, input_rows_count);
         }
         else if constexpr ((
@@ -1999,15 +2078,16 @@ struct ConvertImpl
             || std::is_same_v<FromDataType, DataTypeBFloat16>
             ) && std::is_same_v<ToDataType, DataTypeDate32>)
         {
-            return DateTimeTransformImpl<FromDataType, ToDataType, ToDate32TransformFromSecondsOrDays<typename FromDataType::FieldType, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+            return DateTimeTransformImpl<FromDataType, ToDataType, ToDate32TransformFromSecondsOrDays<typename FromDataType::FieldType, date_time_overflow_behavior>, false>::template execute<Additions>(
                 arguments, result_type, input_rows_count);
         }
         else if constexpr (std::is_same_v<FromDataType, DataTypeDateTime> && std::is_same_v<ToDataType, DataTypeTime>)
         {
-            return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransformFromDateTime<typename FromDataType::FieldType, Int32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+            return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransformFromDateTime<typename FromDataType::FieldType, Int32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
         }
-        /// Special case of converting Int8, Int16, Int32 or (U)Int64 (and also, for convenience, Float32, Float64) to DateTime.
+        /// Special case of converting Int8, Int16, Int32 to DateTime/Time (values that always fit the
+        /// signed path, no positive DateTime overflow).
         else if constexpr ((
                 std::is_same_v<FromDataType, DataTypeInt8>
                 || std::is_same_v<FromDataType, DataTypeInt16>
@@ -2015,33 +2095,47 @@ struct ConvertImpl
             && (std::is_same_v<ToDataType, DataTypeDateTime> || std::is_same_v<ToDataType, DataTypeTime>))
         {
             if constexpr (std::is_same_v<ToDataType, DataTypeDateTime>)
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransformSigned<typename FromDataType::FieldType, UInt32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransformSigned<typename FromDataType::FieldType, UInt32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
             else
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransformSigned<typename FromDataType::FieldType, Int32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransformSigned<typename FromDataType::FieldType, Int32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
         }
-        else if constexpr (std::is_same_v<FromDataType, DataTypeUInt64>
+        /// Unsigned sources to DateTime/Time. UInt32/UInt128/UInt256 must be routed here too (not just
+        /// UInt64): otherwise they fall through to convertNumericGeneral, which ignores
+        /// date_time_overflow_behavior and truncates (e.g. UInt32 4000000 -> Time keeps 4000000 instead
+        /// of clamping/throwing at 3599999). UInt8/UInt16 always fit both targets and stay on the generic path.
+        else if constexpr ((
+                std::is_same_v<FromDataType, DataTypeUInt32>
+                || std::is_same_v<FromDataType, DataTypeUInt64>
+                || std::is_same_v<FromDataType, DataTypeUInt128>
+                || std::is_same_v<FromDataType, DataTypeUInt256>)
             && (std::is_same_v<ToDataType, DataTypeDateTime> || std::is_same_v<ToDataType, DataTypeTime>))
         {
             if constexpr (std::is_same_v<ToDataType, DataTypeDateTime>)
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransform64<typename FromDataType::FieldType, UInt32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransform64<typename FromDataType::FieldType, UInt32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
             else
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransform64<typename FromDataType::FieldType, Int32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransform64<typename FromDataType::FieldType, Int32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
         }
+        /// Signed 64-bit / wide-int / floating sources to DateTime/Time. Int128/Int256/BFloat16 must be
+        /// routed here too: otherwise they fall through to convertNumericGeneral, which ignores
+        /// date_time_overflow_behavior and truncates a wide value instead of saturating/throwing.
         else if constexpr ((
                 std::is_same_v<FromDataType, DataTypeInt64>
+                || std::is_same_v<FromDataType, DataTypeInt128>
+                || std::is_same_v<FromDataType, DataTypeInt256>
                 || std::is_same_v<FromDataType, DataTypeFloat32>
-                || std::is_same_v<FromDataType, DataTypeFloat64>)
+                || std::is_same_v<FromDataType, DataTypeFloat64>
+                || std::is_same_v<FromDataType, DataTypeBFloat16>)
             && (std::is_same_v<ToDataType, DataTypeDateTime> || std::is_same_v<ToDataType, DataTypeTime>))
         {
             if constexpr (std::is_same_v<ToDataType, DataTypeDateTime>)
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransform64Signed<typename FromDataType::FieldType, UInt32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToDateTimeTransform64Signed<typename FromDataType::FieldType, UInt32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
             else
-                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransform64Signed<typename FromDataType::FieldType, Int32, default_date_time_overflow_behavior>, false>::template execute<Additions>(
+                return DateTimeTransformImpl<FromDataType, ToDataType, ToTimeTransform64Signed<typename FromDataType::FieldType, Int32, date_time_overflow_behavior>, false>::template execute<Additions>(
                     arguments, result_type, input_rows_count);
         }
         else if constexpr ((
