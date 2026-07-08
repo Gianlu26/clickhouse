@@ -5,7 +5,12 @@
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnTuple.h>
 #include <Core/Block.h>
+#include <Core/Field.h>
+#include <Common/FieldVisitorToString.h>
+#include <Common/assert_cast.h>
 #include <gtest/gtest.h>
 
 using namespace DB;
@@ -50,10 +55,13 @@ GTEST_TEST(NestedUtils, collect)
 /// RESULT TYPE, independent of the current null map contents. In particular, an EMPTY sample block
 /// (no rows, so no nulls) is used for schema planning (e.g. StorageHive::read); the flattened
 /// subcolumn type must match a data block that carries nulls. The type also follows the extracted
-/// subcolumn nullable policy (`allow_nullable_tuple_in_extracted_subcolumns`): scalar leaves are
-/// always Nullable, but a Tuple-valued element stays plain `Tuple(...)` when the setting is off (the
-/// gtest has no global context, so the setting reads as its default off). Regression for PR #109741
-/// (bot review on the #109726/#101272 fix).
+/// subcolumn nullable policy (`allow_nullable_tuple_in_extracted_subcolumns`, applied at the terminal
+/// extraction point): with the setting off (the gtest has no global context, so it reads as its
+/// default off) an extracted TUPLE element stays plain `Tuple(x UInt32, y String)` with default tuple
+/// values on parent-NULL rows, while a directly extracted deeper SCALAR leaf like `t.a.x` is
+/// `Nullable(UInt32)`. This matches the direct-subcolumn contract in
+/// tests/queries/0_stateless/03917_tuple_inside_nullable_tuple_subcolumns.reference. Regression for
+/// PR #109741 (bot review on the #109726/#101272 fix).
 GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlock)
 {
     DataTypePtr uint_type = std::make_shared<DataTypeUInt32>();
@@ -72,13 +80,13 @@ GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlo
 
     NestedColumnExtractHelper extractor(block, /*case_insentive_=*/false);
 
-    /// The Tuple-valued element t.a must stay plain Tuple(...) with the setting off, but the parent
-    /// null must be pushed down so its scalar leaves are Nullable (direct-subcolumn semantics).
+    /// Extracting the TUPLE element t.a stays plain Tuple(x UInt32, y String) with the setting off
+    /// (default-row semantics on parent NULL), NOT nullable leaves.
     auto col_a = extractor.extractColumn("t.a");
     ASSERT_TRUE(col_a.has_value());
-    ASSERT_EQ(col_a->type->getName(), "Tuple(x Nullable(UInt32), y Nullable(String))");
+    ASSERT_EQ(col_a->type->getName(), "Tuple(x UInt32, y String)");
 
-    /// Deep flattened scalar leaf t.a.x must be Nullable(UInt32), not UInt32.
+    /// Directly extracting the deeper SCALAR leaf t.a.x must be Nullable(UInt32), not UInt32.
     auto col_ax = extractor.extractColumn("t.a.x");
     ASSERT_TRUE(col_ax.has_value());
     ASSERT_EQ(col_ax->type->getName(), "Nullable(UInt32)");
@@ -92,4 +100,46 @@ GTEST_TEST(NestedUtils, extractSubcolumnFromNullableTuplePreservesTypeOnEmptyBlo
     auto col_b = extractor.extractColumn("t.b");
     ASSERT_TRUE(col_b.has_value());
     ASSERT_EQ(col_b->type->getName(), "Nullable(String)");
+}
+
+/// Data-carrying counterpart: with the setting off, extracting the tuple element t.a from a
+/// Nullable(Tuple(a Tuple(x UInt32, y String), b String)) block that has a NULL parent row must
+/// return a plain Tuple(x UInt32, y String) whose NULL row holds the type defaults (0, '') — the
+/// same default-row semantics as the direct-subcolumn contract in
+/// tests/queries/0_stateless/03917_tuple_inside_nullable_tuple_subcolumns.reference. Guards against
+/// the terminal Nullable-unwrap returning garbage instead of defaults at parent-NULL rows.
+GTEST_TEST(NestedUtils, extractTupleElementFromNullableTupleWithNullRowGivesDefaults)
+{
+    DataTypePtr uint_type = std::make_shared<DataTypeUInt32>();
+    DataTypePtr string_type = std::make_shared<DataTypeString>();
+
+    DataTypePtr inner_tuple = std::make_shared<DataTypeTuple>(
+        DataTypes{uint_type, string_type}, Strings{"x", "y"});
+    DataTypePtr outer_tuple = std::make_shared<DataTypeTuple>(
+        DataTypes{inner_tuple, string_type}, Strings{"a", "b"});
+    DataTypePtr nullable_tuple = std::make_shared<DataTypeNullable>(outer_tuple);
+
+    /// Two rows: (( (10,'aa'), 'B' )) and NULL.
+    auto column = nullable_tuple->createColumn();
+    column->insert(Tuple{Tuple{UInt64(10), String("aa")}, String("B")});
+    column->insertDefault();
+    assert_cast<ColumnNullable &>(*column).getNullMapData()[1] = 1;
+
+    Block block;
+    block.insert({std::move(column), nullable_tuple, "t"});
+
+    NestedColumnExtractHelper extractor(block, /*case_insentive_=*/false);
+
+    auto col_a = extractor.extractColumn("t.a");
+    ASSERT_TRUE(col_a.has_value());
+    ASSERT_EQ(col_a->type->getName(), "Tuple(x UInt32, y String)");
+    ASSERT_EQ(col_a->column->size(), 2u);
+
+    Field row0;
+    Field row1;
+    col_a->column->get(0, row0);
+    col_a->column->get(1, row1);
+    ASSERT_EQ(applyVisitor(FieldVisitorToString(), row0), "(10, 'aa')");
+    /// Parent-NULL row must be the tuple default, not garbage.
+    ASSERT_EQ(applyVisitor(FieldVisitorToString(), row1), "(0, '')");
 }
