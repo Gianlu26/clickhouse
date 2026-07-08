@@ -96,6 +96,9 @@ public:
     FormatSettings::EscapingRule getEscapingRule() const override { return FormatSettings::EscapingRule::CSV; }
     bool readFieldImpl(ReadBuffer & istr, DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization);
     bool readFieldOrDefault(DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization);
+    /// Skip a Tuple serialized into up to num_elements separate CSV fields, leaving buf at the
+    /// next top-level delimiter. Used to recover after a failed separate-column Tuple parse.
+    void skipSeparateColumnTuple(size_t num_elements);
 
 protected:
     PeekableReadBuffer * buf;

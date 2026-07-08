@@ -1,0 +1,32 @@
+leading null, null_as_default=1
+(NULL,1)
+nullable combos
+(2,NULL)
+(4,5)
+(NULL,3)
+(NULL,NULL)
+three elements
+(NULL,NULL,3)
+null_as_default=0
+(NULL,1)
+separate_columns=0
+(NULL,1)
+plain column null_as_default
+0
+7
+outer nullable tuple
+\N
+(NULL,2)
+(3,4)
+outer nullable tuple lc element
+(NULL,1)
+use_default_on_bad_values, non-nullable tuple
+(NULL,1)
+use_default_on_bad_values, outer nullable tuple
+(NULL,1)
+use_default_on_bad_values, bad tuple element between columns
+1	(NULL,0)	2
+use_default_on_bad_values, bad second tuple element between columns
+1	(NULL,0)	2
+use_default_on_bad_values, valid tuple between columns
+1	(NULL,7)	2

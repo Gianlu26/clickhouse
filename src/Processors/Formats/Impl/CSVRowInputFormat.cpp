@@ -412,9 +412,34 @@ bool CSVFormatReader::readField(
     return readFieldImpl(*buf, column, type, serialization);
 }
 
+/// A Tuple serialized into separate CSV columns can start with a NULL element (`\N`),
+/// e.g. `\N,1` for `Tuple(Nullable(Int32), Int32)`. That leading `\N` is one element's
+/// NULL, not the whole Tuple being NULL. Only a bare `\N` at the end of the record means
+/// the whole Tuple is NULL. Distinguish the two by the character right after `\N`: the
+/// tuple delimiter means it is the first element, a record terminator (or eof) means the
+/// whole Tuple.
+static bool startsWithNullElementOfSeparateTuple(ReadBuffer & istr, const FormatSettings & format_settings)
+{
+    const String & null_representation = format_settings.csv.null_representation;
+    if (null_representation.empty())
+        return false;
+
+    auto * peekable = dynamic_cast<PeekableReadBuffer *>(&istr);
+    if (!peekable)
+        return false;
+
+    PeekableReadBufferCheckpoint checkpoint(*peekable, /*auto_rollback=*/true);
+    if (!checkString(null_representation, *peekable))
+        return false;
+    return !peekable->eof() && *peekable->position() == format_settings.csv.tuple_delimiter;
+}
+
 bool CSVFormatReader::readFieldImpl(ReadBuffer & istr, DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization)
 {
-    if (format_settings.null_as_default && !isNullableOrLowCardinalityNullable(type))
+    const bool is_separate_tuple = isTuple(type) && format_settings.csv.deserialize_separate_columns_into_tuple;
+
+    if (format_settings.null_as_default && !isNullableOrLowCardinalityNullable(type)
+        && !(is_separate_tuple && startsWithNullElementOfSeparateTuple(istr, format_settings)))
     {
         /// If value is null but type is not nullable then use default value instead.
         return SerializationNullable::deserializeNullAsDefaultOrNestedTextCSV(column, istr, format_settings, serialization);
@@ -427,6 +452,49 @@ bool CSVFormatReader::readFieldImpl(ReadBuffer & istr, DB::IColumn & column, con
 
 bool CSVFormatReader::readFieldOrDefault(DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization)
 {
+    /// A Tuple serialized into separate CSV columns spans several fields (e.g. `\N,1`), so it
+    /// cannot be isolated with readCSVField (which stops at the first delimiter). Deserialize it
+    /// straight from the input buffer, keeping the tuple-aware lookahead in readFieldImpl usable.
+    /// A bad element may not throw (e.g. `foo` for an Int32 element consumes nothing), so treat the
+    /// value as bad both when parsing throws AND when it leaves the buffer somewhere other than the
+    /// next top-level boundary. On a bad value, rewind and structurally skip the whole logical Tuple
+    /// so the buffer lands at the next top-level delimiter (not mid-tuple) before defaulting.
+    if (const auto * tuple_type = typeid_cast<const DataTypeTuple *>(removeNullable(type).get());
+        tuple_type && format_settings.csv.deserialize_separate_columns_into_tuple)
+    {
+        size_t tuple_col_size = column.size();
+        bool is_bad_value = false;
+        bool res = false;
+        buf->setCheckpoint();
+        try
+        {
+            res = readFieldImpl(*buf, column, type, serialization);
+            skipWhitespacesAndTabs(*buf, format_settings.csv.allow_whitespace_or_tab_as_delimiter);
+            /// The whole logical Tuple must end at a top-level field delimiter or the record end.
+            if (!buf->eof() && *buf->position() != format_settings.csv.delimiter
+                && *buf->position() != '\n' && *buf->position() != '\r')
+                is_bad_value = true;
+        }
+        catch (const Exception &)
+        {
+            is_bad_value = true;
+        }
+
+        if (!is_bad_value)
+        {
+            buf->dropCheckpoint();
+            return res;
+        }
+
+        if (column.size() == tuple_col_size + 1)
+            column.popBack(1);
+        buf->rollbackToCheckpoint();
+        buf->dropCheckpoint();
+        skipSeparateColumnTuple(tuple_type->getElements().size());
+        column.insertDefault();
+        return false;
+    }
+
     String field;
     readCSVField(field, *buf, format_settings.csv);
     ReadBufferFromString tmp_buf(field);
@@ -453,6 +521,25 @@ bool CSVFormatReader::readFieldOrDefault(DB::IColumn & column, const DB::DataTyp
         column.popBack(1);
     column.insertDefault();
     return false;
+}
+
+void CSVFormatReader::skipSeparateColumnTuple(size_t num_elements)
+{
+    /// A separate-column Tuple occupies exactly num_elements CSV fields joined by the tuple
+    /// delimiter. Consume that many fields so the buffer ends at the next top-level delimiter
+    /// (or the end of the record). Stop early if the record ends before all elements are seen.
+    for (size_t i = 0; i < num_elements; ++i)
+    {
+        if (i != 0)
+        {
+            skipWhitespacesAndTabs(*buf, format_settings.csv.allow_whitespace_or_tab_as_delimiter);
+            if (!checkChar(format_settings.csv.tuple_delimiter, *buf))
+                return;
+        }
+        skipWhitespacesAndTabs(*buf, format_settings.csv.allow_whitespace_or_tab_as_delimiter);
+        NullOutput out;
+        readCSVStringInto(out, *buf, format_settings.csv);
+    }
 }
 
 void CSVFormatReader::skipPrefixBeforeHeader()
