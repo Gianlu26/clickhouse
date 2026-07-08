@@ -369,7 +369,25 @@
                 "reference/engines/table-engines/mergetree-family/replication",
                 "reference/engines/table-engines/mergetree-family/summingmergetree",
                 "reference/engines/table-engines/mergetree-family/textindexes",
-                "reference/engines/table-engines/mergetree-family/versionedcollapsingmergetree"
+                "reference/engines/table-engines/mergetree-family/versionedcollapsingmergetree",
+                {
+                  "group": "Data Skipping Indexes",
+                  "expandable": true,
+                  "expanded": false,
+                  "root": "reference/engines/table-engines/mergetree-family/skipping-indexes/index",
+                  "pages": [
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/index",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/bloom_filter",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/hypothesis",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/minmax",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/ngrambf_v1",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/set",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/sparse_grams",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/text",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/tokenbf_v1",
+                    "reference/engines/table-engines/mergetree-family/skipping-indexes/vector_similarity"
+                  ]
+                }
               ]
             },
             {
@@ -405,7 +423,7 @@
           "pages": [
             "reference/engines/database-engines/atomic",
             "reference/engines/database-engines/backup",
-            "reference/engines/database-engines/datalake",
+            "reference/engines/database-engines/datalakecatalog",
             "reference/engines/database-engines/materialized-postgresql",
             "reference/engines/database-engines/mysql",
             "reference/engines/database-engines/postgresql",
@@ -933,11 +951,37 @@
       ]
     },
     {
+      "group": "Disk Types",
+      "expandable": true,
+      "expanded": false,
+      "root": "reference/disks/index",
+      "pages": [
+        "reference/disks/index",
+        "reference/disks/azure_blob_storage",
+        "reference/disks/cache",
+        "reference/disks/encrypted",
+        "reference/disks/hdfs",
+        "reference/disks/local",
+        "reference/disks/local_blob_storage",
+        "reference/disks/object_storage",
+        "reference/disks/s3",
+        "reference/disks/s3_plain",
+        "reference/disks/s3_plain_rewritable",
+        "reference/disks/s3_with_keeper",
+        "reference/disks/web"
+      ]
+    },
+    {
       "group": "System Tables",
       "expandable": true,
       "expanded": false,
       "root": "reference/system-tables/overview",
       "pages": [
+        "reference/system-tables/dictionary_layouts",
+        "reference/system-tables/dictionary_sources",
+        "reference/system-tables/disk_types",
+        "reference/system-tables/documentation",
+        "reference/system-tables/iceberg_files",
         "reference/system-tables/index",
         "reference/system-tables/aggregate_function_combinators",
         "reference/system-tables/aggregated_zookeeper_log",
@@ -1008,6 +1052,9 @@
         "reference/system-tables/jemalloc_stats",
         "reference/system-tables/jemalloc_profile_text",
         "reference/system-tables/kafka_consumers",
+        "reference/system-tables/keeper_changelogs",
+        "reference/system-tables/keeper_cluster",
+        "reference/system-tables/keeper_snapshots",
         "reference/system-tables/keywords",
         "reference/system-tables/licenses",
         "reference/system-tables/macros",
