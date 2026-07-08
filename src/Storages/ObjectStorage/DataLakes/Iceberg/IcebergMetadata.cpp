@@ -33,6 +33,7 @@
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Stringifier.h>
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 
 #include <Interpreters/PreparedSets.h>
 #include <Storages/ObjectStorage/Utils.h>
@@ -121,6 +122,12 @@ extern const int ICEBERG_SPECIFICATION_VIOLATION;
 extern const int S3_ERROR;
 extern const int TABLE_ALREADY_EXISTS;
 extern const int SUPPORT_IS_DISABLED;
+extern const int FAULT_INJECTED;
+}
+
+namespace FailPoints
+{
+extern const char iceberg_drop_metadata_anchor_fail[];
 }
 
 namespace Setting
@@ -1338,7 +1345,7 @@ SinkToStoragePtr IcebergMetadata::write(
     }
 }
 
-void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & commit, bool best_effort)
+void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & commit, DropCleanupPolicy policy)
 {
     if (!context->getSettingsRef()[Setting::iceberg_delete_data_on_drop].value)
     {
@@ -1347,28 +1354,41 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
         return;
     }
 
-    /// Empty prefix: listFiles keys on `path / prefix`, so the prefix must be empty to enumerate
-    /// everything under the table path (passing table_path here too matches nothing).
-    /// This runs before any deletion, so a throw here leaves the table untouched and is safe to
-    /// propagate even on the best_effort path (the caller reattaches an intact table).
-    auto files = listFiles(*object_storage, persistent_components.table_path, "", "");
+    /// The drop runs in three phases: delete data/manifest files, run the caller's commit (catalog
+    /// entry removal), then delete the metadata anchor. `policy` selects, per phase, whether a
+    /// per-object failure is propagated or logged and swallowed:
+    ///  - Reattaching (DatabaseOnDisk / DatabaseMemory / DatabaseOrdinary): the caller reattaches the
+    ///    table on any thrown drop(), so once deletion has started every phase must swallow -- a
+    ///    rethrow would roll a partially deleted (corrupted) table back into service.
+    ///  - AsyncRetry (DatabaseAtomic / DatabaseReplicated): the async DatabaseCatalog::dropTableFinally
+    ///    retries a thrown drop() and only removes the dropped metadata after drop() returns, so every
+    ///    phase must propagate -- swallowing would report success and drop the retry metadata while
+    ///    files or anchors can still remain.
+    ///  - CatalogRetry (DatabaseDataLake): a DROP is retryable via the surviving catalog entry and
+    ///    metadata anchor, so pre-commit phases must propagate (the retry rebuilds and re-cleans). But
+    ///    once commit() removes the catalog row the drop is no longer retryable, so the post-commit
+    ///    anchor phase must swallow -- else the DROP reports failure while the table is gone and a
+    ///    surviving *.metadata.json blocks re-create with TABLE_ALREADY_EXISTS and no SQL retry path.
+    const bool swallow_before_commit = policy == DropCleanupPolicy::Reattaching;
+    const bool swallow_after_commit = policy == DropCleanupPolicy::Reattaching || policy == DropCleanupPolicy::CatalogRetry;
 
-    /// After the first object is deleted the table is no longer self-consistent. Self-managed
-    /// callers (DatabaseOnDisk / DatabaseMemory) reattach the table on any thrown drop(), so on
-    /// that path (best_effort) a later per-object failure must be logged and swallowed rather than
-    /// propagated: rethrowing would roll a partially deleted table back into service (corruption).
-    /// On the catalog path (best_effort = false) failures propagate so the DROP stays retryable via
-    /// the surviving catalog entry and metadata anchor.
-    auto remove_object = [&](const String & file, const char * kind)
+    auto remove_object = [&](const String & file, const char * kind, bool swallow, bool inject_failure)
     {
         try
         {
+            /// Models an object-storage failure at this deletion, to check the swallow/propagate
+            /// behavior of the phase it belongs to. Fired inside the try so it exercises the same
+            /// path a real removeObjectIfExists failure would.
+            if (inject_failure)
+                fiu_do_on(FailPoints::iceberg_drop_metadata_anchor_fail, {
+                    throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure during Iceberg drop metadata anchor deletion");
+                });
             LOG_DEBUG(log, "Deleting Iceberg {} file on drop: {}", kind, file);
             object_storage->removeObjectIfExists(StoredObject(file));
         }
         catch (...)
         {
-            if (!best_effort)
+            if (!swallow)
                 throw;
             LOG_WARNING(
                 log,
@@ -1378,6 +1398,12 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
                 getCurrentExceptionMessage(/* with_stacktrace */ false));
         }
     };
+
+    /// Empty prefix: listFiles keys on `path / prefix`, so the prefix must be empty to enumerate
+    /// everything under the table path (passing table_path here too matches nothing).
+    /// This runs before any deletion, so a throw here leaves the table untouched and is always safe
+    /// to propagate (the reattaching caller reattaches an intact table; the retry callers retry it).
+    auto files = listFiles(*object_storage, persistent_components.table_path, "", "");
 
     /// Delete data and manifest files first but keep the metadata anchor. A DROP retry
     /// reconstructs IcebergMetadata from that anchor (DatabaseDataLake copies its location into
@@ -1395,14 +1421,12 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
             metadata_files.push_back(file);
             continue;
         }
-        remove_object(file, "data");
+        remove_object(file, "data", swallow_before_commit, /* inject_failure */ false);
     }
 
     /// Remove the catalog entry: the commit point of the drop. Everything above is retryable
     /// (table still registered, metadata anchor intact); once this succeeds the table is gone.
-    /// On the best_effort path the caller reattaches on a throw, so swallow a commit failure too:
-    /// data is already gone, resurrecting the table would leave it corrupted.
-    if (best_effort)
+    if (swallow_before_commit)
     {
         try
         {
@@ -1419,11 +1443,11 @@ void IcebergMetadata::drop(ContextPtr context, const std::function<void()> & com
     else
         commit();
 
-    /// Delete the metadata anchor last. The table is already unregistered here, so a failure only
-    /// orphans the small metadata file(s) (the data is already gone) without affecting the
-    /// correctness or completeness of the drop.
+    /// Delete the metadata anchor last. On the AsyncRetry path a failure propagates so the retry
+    /// finishes the cleanup; on the Reattaching and CatalogRetry paths it is swallowed (the table is
+    /// already gone and, for CatalogRetry, no longer retryable -- see swallow_after_commit above).
     for (const auto & file : metadata_files)
-        remove_object(file, "metadata");
+        remove_object(file, "metadata", swallow_after_commit, /* inject_failure */ true);
 }
 
 ColumnMapperPtr IcebergMetadata::getColumnMapperForObject(ObjectInfoPtr object_info) const

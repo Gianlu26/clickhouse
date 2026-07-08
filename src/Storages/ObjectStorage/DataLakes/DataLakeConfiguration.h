@@ -327,10 +327,10 @@ public:
         return current_metadata->getColumnMapperForCurrentSchema(storage_metadata_snapshot, context);
     }
 
-    void drop(ContextPtr local_context, const std::function<void()> & commit, bool best_effort) override
+    void drop(ContextPtr local_context, const std::function<void()> & commit, DropCleanupPolicy policy) override
     {
         if (current_metadata)
-            current_metadata->drop(local_context, commit, best_effort);
+            current_metadata->drop(local_context, commit, policy);
         else
             /// No metadata loaded (e.g. non-Iceberg engine or cleanup disabled): nothing to
             /// delete, so just run the caller's commit point (catalog entry removal).

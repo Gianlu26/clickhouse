@@ -47,5 +47,26 @@ ${CLICKHOUSE_CLIENT} --query "SYSTEM DISABLE FAILPOINT iceberg_drop_catalog_remo
 # The table must be gone, not reattached into service.
 ${CLICKHOUSE_CLIENT} --query "EXISTS TABLE ${DB}.t" | sed 's/^0$/table dropped/; s/^1$/table STILL EXISTS/'
 
+# Second scenario: a failure in the POST-COMMIT metadata anchor phase must also be swallowed on the
+# reattaching path. The anchor is deleted after the commit point, so the table is already gone;
+# propagating here would reattach a corrupted (data-deleted) table. iceberg_drop_metadata_anchor_fail
+# fires while deleting *.metadata.json.
+TABLE_PATH2="${USER_FILES_PATH}/t_04366_anchor_${CLICKHOUSE_DATABASE}_${RANDOM}/"
+rm -rf "${TABLE_PATH2}" 2>/dev/null
+${CLICKHOUSE_CLIENT} --query "CREATE TABLE ${DB}.t2 (x Int32) ENGINE = IcebergLocal('${TABLE_PATH2}')"
+${CLICKHOUSE_CLIENT} --query "INSERT INTO ${DB}.t2 SETTINGS allow_insert_into_iceberg = 1 VALUES (1)"
+
+${CLICKHOUSE_CLIENT} --query "SYSTEM ENABLE FAILPOINT iceberg_drop_metadata_anchor_fail"
+
+if ${CLICKHOUSE_CLIENT} --iceberg_delete_data_on_drop=1 --query "DROP TABLE ${DB}.t2 SYNC" 2>/dev/null; then
+    echo "drop with post-commit anchor failure: succeeded (best-effort)"
+else
+    echo "drop with post-commit anchor failure: FAILED (propagated)"
+fi
+
+${CLICKHOUSE_CLIENT} --query "SYSTEM DISABLE FAILPOINT iceberg_drop_metadata_anchor_fail"
+
+${CLICKHOUSE_CLIENT} --query "EXISTS TABLE ${DB}.t2" | sed 's/^0$/table dropped/; s/^1$/table STILL EXISTS/'
+
 ${CLICKHOUSE_CLIENT} --query "DROP DATABASE IF EXISTS ${DB}"
-rm -rf "${TABLE_PATH}" 2>/dev/null
+rm -rf "${TABLE_PATH}" "${TABLE_PATH2}" 2>/dev/null

@@ -293,9 +293,10 @@ public:
     }
 
     /// See IDataLakeMetadata::drop: `commit` (catalog entry removal) is invoked exactly once,
-    /// between data deletion and metadata deletion; `best_effort` swallows post-delete failures on
-    /// callers that reattach the table on a thrown drop(). The default just runs `commit`.
-    virtual void drop(ContextPtr, const std::function<void()> & commit, bool /*best_effort*/) { commit(); }
+    /// between data deletion and metadata deletion; `policy` (see DropCleanupPolicy) selects whether
+    /// per-object failures are propagated or swallowed per owning-database semantics. The default
+    /// just runs `commit`.
+    virtual void drop(ContextPtr, const std::function<void()> & commit, DropCleanupPolicy /*policy*/) { commit(); }
 
     virtual bool isBackgroundExecutable() const
     {

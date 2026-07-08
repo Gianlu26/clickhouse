@@ -35,6 +35,7 @@
 #include <Storages/ObjectStorage/DataLakes/DeltaLake/TableSnapshot.h>
 #include <Storages/ObjectStorage/DataLakes/DeltaLakeMetadataDeltaKernel.h>
 #include <Interpreters/StorageID.h>
+#include <Databases/IDatabase.h>
 #include <Databases/LoadingStrictnessLevel.h>
 #include <Databases/DataLake/Common.h>
 #include <Storages/ColumnsDescription.h>
@@ -837,15 +838,29 @@ void StorageObjectStorage::drop()
         }
     };
 
-    /// Self-managed tables (no catalog) live in databases that treat drop() as transactional and
-    /// reattach the table on any thrown exception (DatabaseOnDisk / DatabaseMemory / DatabaseOrdinary).
-    /// Since drop() irreversibly deletes files, a thrown exception after deletion has started would
-    /// roll a partially deleted table back into service (corruption), so this path deletes
-    /// best-effort: post-delete failures are logged and swallowed rather than propagated. The
-    /// catalog-backed path (DatabaseDataLake) does not reattach; there failures propagate so the
-    /// DROP stays retryable via the surviving catalog entry and metadata anchor.
-    const bool best_effort_cleanup = catalog == nullptr;
-    configuration->drop(drop_context, commit, best_effort_cleanup);
+    /// Select how the cleanup handles a thrown per-object failure, based on how the owning database
+    /// handles a thrown drop() (see DropCleanupPolicy):
+    ///  - DatabaseDataLake (catalog-backed, catalog != nullptr): CatalogRetry. The DROP is retryable
+    ///    via the surviving catalog entry and metadata anchor, so pre-commit failures propagate; the
+    ///    post-commit anchor phase is swallowed (catalog row already gone, no retry path left).
+    ///  - Ordinary / Memory (self-managed, Nil database UUID): Reattaching. These reattach the table
+    ///    on a thrown drop(), so once deletion starts failures are swallowed -- rethrowing would roll
+    ///    a partially deleted (corrupted) table back into service.
+    ///  - Atomic / Replicated (self-managed, non-Nil UUID): AsyncRetry. These do not reattach; the
+    ///    async DatabaseCatalog::dropTableFinally retries a thrown drop() and only removes the dropped
+    ///    metadata after drop() returns, so failures propagate (including the anchor phase) to let the
+    ///    retry finish -- swallowing would report success and drop the retry metadata while files or
+    ///    anchors can still remain.
+    /// The Nil-vs-non-Nil database UUID is the same discriminator InterpreterDropQuery uses to tell
+    /// atomic from non-atomic drop handling.
+    DropCleanupPolicy policy = DropCleanupPolicy::CatalogRetry;
+    if (catalog == nullptr)
+    {
+        auto database = DatabaseCatalog::instance().tryGetDatabase(storage_id.database_name);
+        policy = (database && database->getUUID() == UUIDHelpers::Nil) ? DropCleanupPolicy::Reattaching
+                                                                       : DropCleanupPolicy::AsyncRetry;
+    }
+    configuration->drop(drop_context, commit, policy);
 }
 
 std::unique_ptr<ReadBufferIterator> StorageObjectStorage::createReadBufferIterator(

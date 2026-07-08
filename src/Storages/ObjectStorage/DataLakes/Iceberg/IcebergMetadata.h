@@ -176,7 +176,7 @@ public:
         StorageMetadataPtr storage_metadata,
         ContextPtr local_context) const override;
 
-    void drop(ContextPtr context, const std::function<void()> & commit, bool best_effort) override;
+    void drop(ContextPtr context, const std::function<void()> & commit, DropCleanupPolicy policy) override;
 
     static DataLakeMetadataPtr createWithDeserialization(
         const ObjectStoragePtr & object_storage,
