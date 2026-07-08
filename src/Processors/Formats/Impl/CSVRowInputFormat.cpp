@@ -404,7 +404,11 @@ bool CSVFormatReader::readField(
 
 bool CSVFormatReader::readFieldImpl(ReadBuffer & istr, DB::IColumn & column, const DB::DataTypePtr & type, const DB::SerializationPtr & serialization)
 {
-    if (format_settings.null_as_default && !isNullableOrLowCardinalityNullable(type))
+    /// A Tuple serialized into separate CSV columns can start with a NULL element (\N),
+    /// which is not the same as the whole Tuple being NULL. Let SerializationTuple handle
+    /// null_as_default per element instead of matching the leading \N as a whole-column NULL.
+    if (format_settings.null_as_default && !isNullableOrLowCardinalityNullable(type)
+        && !(isTuple(type) && format_settings.csv.deserialize_separate_columns_into_tuple))
     {
         /// If value is null but type is not nullable then use default value instead.
         return SerializationNullable::deserializeNullAsDefaultOrNestedTextCSV(column, istr, format_settings, serialization);

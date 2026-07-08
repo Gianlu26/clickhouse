@@ -1,0 +1,16 @@
+leading null, null_as_default=1
+(NULL,1)
+nullable combos
+(2,NULL)
+(4,5)
+(NULL,3)
+(NULL,NULL)
+three elements
+(NULL,NULL,3)
+null_as_default=0
+(NULL,1)
+separate_columns=0
+(NULL,1)
+plain column null_as_default
+0
+7
