@@ -216,6 +216,10 @@ MergeTreeReadPoolBase::buildReadTaskInfo(const RangesInDataPart & part_with_rang
 #endif
     );
     read_task_info.read_hints = part_with_ranges.read_hints;
+    /// UNIQUE KEY — propagate the pinned bitmap snapshot from
+    /// `selectRangesToRead`. Null for non-unique-key tables and for parts
+    /// without deletions.
+    read_task_info.delete_bitmap = part_with_ranges.delete_bitmap;
 
     auto options = GetColumnsOptions(GetColumnsOptions::AllPhysical)
         .withVirtuals(VirtualsKind::All, VirtualsMaterializationPlace::Reader)
