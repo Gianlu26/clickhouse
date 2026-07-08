@@ -3710,6 +3710,50 @@ async function getServerStatus(server_address, user, password) {
 /// databases (those that still exist).
 let opened_databases = new Set();
 
+/// The database the user selected in the database panel. When set, it is passed as the
+/// default database (`&database=`) for queries run from the editor, so unqualified table
+/// names resolve against it. It is cleared when the connection identity changes (see
+/// `resetConnectionScopedState`), since it refers to a database on the previous connection; a
+/// connection-field edit that does not change the semantic identity — a cosmetic URL normalization
+/// or a password-only change — keeps it.
+/// The selection is committed synchronously on the panel click by `commitSelectedDatabase` (not
+/// after the table list finishes loading), so a `Run` issued before the load returns already
+/// targets it. It is a connection-scoped setting (like the server address and user), so it is
+/// seeded from the URL and serialized back into every history URL by `buildHistoryParams`: a
+/// shared or reloaded link — including an auto-run `run=1` link — then resolves unqualified names
+/// against the same database, instead of silently falling back to the server default. On a
+/// Back/Forward step, `window.onpopstate` restores it from the navigated URL — but only when that
+/// entry belongs to the current connection (server/user), since the connection itself is global
+/// and is not restored by history navigation; a cross-connection entry's database is left alone
+/// rather than imported into the live connection.
+let selected_database = current_url.searchParams.get('database');
+
+/// The (server, user) connection the current `selected_database` belongs to.
+/// `resetConnectionScopedState` compares the live connection against this — via the same
+/// `sameServerAddress` / `effectiveConnectionUser` identity the `window.onpopstate` restore gate
+/// uses — so an edit to a connection field that does not change the semantic identity keeps the
+/// selection instead of silently dropping it (and retargeting the next unqualified `Run` to the
+/// server default). It is refreshed wherever `selected_database` is set: here from the URL at load,
+/// on a panel click (`commitSelectedDatabase`), and on a Back/Forward restore (`window.onpopstate`).
+/// Null when nothing is selected.
+let selected_database_connection = null;
+
+/// Record (or clear, when nothing is selected) the connection `selected_database` belongs to. The
+/// connection fields are read live: `url_elem`/`user_elem` are already seeded from the URL by the
+/// startup block above, so the initial call below captures the connection the URL's `database=`
+/// was chosen for.
+function stampSelectedDatabaseConnection() {
+    selected_database_connection = selected_database === null
+        ? null
+        : {server: url_elem.value, user: user_elem.value};
+}
+stampSelectedDatabaseConnection();
+
+/// The server's current database (`currentDatabase()`), recorded while building the database
+/// panel. The highlight falls back to it when nothing is selected (e.g. after a history
+/// navigation to an entry that carried no `database=`), without re-querying `system.databases`.
+let server_current_database = null;
+
 let load_databases_request_num = 0;
 async function loadDatabases(server_address, user, password) {
     ++load_databases_request_num;
@@ -3755,11 +3799,18 @@ async function loadDatabases(server_address, user, password) {
             || a.database.localeCompare(b.database, undefined, { numeric: true });
     });
 
+    /// Record the server's current database so the highlight can fall back to it (see
+    /// `applySelectedDatabaseHighlight`) without re-querying `system.databases`.
+    server_current_database = (json.data.find(e => e.current) || {}).database ?? null;
+
     for (let elem of json.data) {
         let database = document.createElement('div');
         database.className = 'database';
         let database_link = document.createElement('button');
-        if (elem.current) database_link.className = 'current';
+        /// The database name is stamped as a data attribute (not read back from the button text,
+        /// which also carries the table-count badge) so `applySelectedDatabaseHighlight` can move
+        /// the `.current` class between rows without rebuilding the list.
+        database_link.dataset.database = elem.database;
         database_link.append(elem.database);
         database.appendChild(database_link);
         let tables = document.createElement('div');
@@ -3783,10 +3834,13 @@ async function loadDatabases(server_address, user, password) {
         let row_load_generation = 0;
 
         /// Reload the tables of this database, showing the hourglass (and hiding the refresh
-        /// button) while loading. `set_current` moves the current-database highlight to this row
-        /// (a manual open or refresh); restoring the previously expanded state passes false so
-        /// the highlight stays on the actual current database.
-        const refreshTables = (set_current = true) => {
+        /// button) while loading. `set_current` commits this database as the editor's selected
+        /// database (a manual open of a collapsed row); a refresh or a restore of the previously
+        /// expanded state passes false, so merely reloading a row's table list never silently
+        /// retargets editor queries to it. `quiet` (defaulting to a background restore, i.e.
+        /// `!set_current`) suppresses surfacing the load's error in the main result pane; an
+        /// explicit refresh overrides it to keep surfacing errors as before.
+        const refreshTables = (set_current = true, quiet = !set_current) => {
             const generation = ++row_load_generation;
             /// A load stays relevant only while its generation is still the latest for this row
             /// and the row is still attached to the document. Closing the whole database panel
@@ -3799,7 +3853,7 @@ async function loadDatabases(server_address, user, password) {
             hourglass.className = 'loading-hourglass';
             hourglass.textContent = '\u29D7';
             database_link.after(hourglass);
-            return loadTables(server_address, user, password, elem.database, database, set_current, is_current).then(ok => {
+            return loadTables(server_address, user, password, elem.database, database, set_current, is_current, quiet).then(ok => {
                 hourglass.remove();
                 /// Only restore the button while this load is still the current one for the row;
                 /// otherwise the row was collapsed (the button is detached) or a newer refresh owns it.
@@ -3810,7 +3864,11 @@ async function loadDatabases(server_address, user, password) {
 
         refresh_button.addEventListener('click', e => {
             e.stopPropagation();
-            if (database.dataset['opened']) refreshTables();
+            /// A refresh reloads this row's table list only. It must not commit the selection
+            /// (`set_current = false`), so refreshing an already-open database never silently
+            /// retargets the editor's default database to it; but it still surfaces its errors
+            /// (`quiet = false`), since it is an explicit user action, not a background restore.
+            if (database.dataset['opened']) refreshTables(false, false);
         });
 
         /// Open a collapsed database, or restore a previously expanded one on panel reopen.
@@ -3875,6 +3933,54 @@ async function loadDatabases(server_address, user, password) {
             openDatabase(false);
         }
     }
+
+    /// The selected database survives closing and reopening the panel (it is only cleared on a
+    /// connection change) and can be seeded from the URL, but the reopen path never re-runs a
+    /// `set_current` load, so the highlight would otherwise snap back to `currentDatabase()` and
+    /// the panel would show a different database than the one unqualified names actually resolve
+    /// against. Highlight the selected database (or fall back to the server's current one).
+    applySelectedDatabaseHighlight();
+}
+
+/// Move the `.current` highlight of the database panel to `selected_database` (or, when nothing
+/// is selected or the selection no longer exists, to the server's current database), without
+/// reloading the list. Used both while building the list in `loadDatabases` and after a history
+/// navigation changes `selected_database`, so the open panel always shows the database that the
+/// next run and unqualified names actually resolve against. A no-op when the panel is empty.
+function applySelectedDatabaseHighlight() {
+    const databases_elem = document.getElementById('databases');
+    if (!databases_elem) return;
+    const buttons = databases_elem.querySelectorAll('button[data-database]');
+    const has_selected = selected_database
+        && Array.from(buttons).some(b => b.dataset.database === selected_database);
+    /// When a database is explicitly selected, highlight it only while it is actually present in
+    /// the list, and otherwise highlight nothing: falling back to the server's current database
+    /// would make the panel claim one database while `postSingle`/`postMulti` still run against
+    /// the (still-set) selection — a stale panel relative to a navigated `database=`, or a
+    /// selection that has since disappeared from `system.databases`, would then lie about the next
+    /// run. The `null` target matches no row, so nothing is highlighted until an authoritative
+    /// reload brings the row back or the selection is cleared (on a connection change). Only fall
+    /// back to the server default when nothing is selected at all.
+    const target = selected_database ? (has_selected ? selected_database : null) : server_current_database;
+    for (const button of buttons) {
+        button.classList.toggle('current', button.dataset.database === target);
+    }
+}
+
+/// Commit a database selection made in the panel: record it as the default database for editor
+/// queries (`selected_database`), move the panel highlight to it, and fold it into the current
+/// browser-history entry so a reload or shared link carries the new `database=` (and drops `run=1`
+/// once the selection no longer matches the database that produced the shown result — see
+/// `tabReflectsRun`). Called synchronously on the trusted panel click — before the table list is
+/// even requested — so a `Run` issued before the load returns already targets the just-clicked
+/// database, and so switching databases restamps the entry the same way a query or parameter edit
+/// does (`refreshCurrentHistoryEntry`) instead of leaving a stale `database=`/`run=1` in the URL.
+function commitSelectedDatabase(database) {
+    selected_database = database;
+    stampSelectedDatabaseConnection();
+    applySelectedDatabaseHighlight();
+    captureActiveTab();
+    refreshCurrentHistoryEntry(getActiveTab());
 }
 
 function makeSVG(viewBox, ...paths)
@@ -4000,34 +4106,33 @@ function getTableIcon(engine)
 /// guard must be scoped to each container: a load is only superseded by a newer
 /// load of the same database, not by a concurrent load of a different one.
 let load_tables_request_nums = new WeakMap();
-/// The current-database highlight is a singleton, so the per-container token above is not
-/// enough to protect it: it tracks the latest manual database selection. If the user opens
-/// `a` and then `b` before `a` finishes loading, the highlight must end up on `b` regardless
-/// of which load's query returns first - otherwise a slower earlier open would steal it back.
-let current_selection_num = 0;
-async function loadTables(server_address, user, password, database, container, set_current = true, is_current = null) {
+async function loadTables(server_address, user, password, database, container, set_current = true, is_current = null, quiet = !set_current) {
     const request_num = (load_tables_request_nums.get(container) || 0) + 1;
     load_tables_request_nums.set(container, request_num);
 
-    /// Capture the latest-selection token synchronously, before awaiting, so that the most
-    /// recent click wins regardless of which load's query returns first. Restoring the
-    /// expanded state passes set_current = false and must not move the highlight.
-    const selection_num = set_current ? ++current_selection_num : 0;
+    /// Commit the database selection synchronously, on the trusted click — before the table list
+    /// query is even issued — so a `Run` fired before the load returns already targets the
+    /// just-clicked database. The async load below only repaints the list; the latest click always
+    /// wins because click handlers run to completion (nothing interleaves before the first await),
+    /// so no per-selection token is needed to arbitrate concurrent loads. A restore load
+    /// (set_current = false) is background panel maintenance and must not move the selection.
+    if (set_current) commitSelectedDatabase(database);
 
     /// Capture the connection generation before awaiting: an explicit (non-quiet) open/refresh
     /// whose connection is replaced while its `system.tables` query is in flight must not report
     /// its result into the main result pane (see `auxiliaryQuery`).
     const generation = connectionGeneration;
 
-    /// A restore load (set_current = false) is a background panel-maintenance query triggered by
-    /// merely reopening the panel, so it runs quietly: it must not overwrite the main result pane
-    /// with its own success or error. An explicit open/refresh (set_current = true) keeps
-    /// surfacing its error as before.
+    /// A restore load is a background panel-maintenance query triggered by merely reopening the
+    /// panel, so it runs quietly (`quiet = true`): it must not overwrite the main result pane with
+    /// its own success or error. An explicit open or refresh keeps surfacing its error as before
+    /// (`quiet = false`). `quiet` is decoupled from `set_current` so a refresh can reload the list
+    /// without committing the selection yet still report failures.
     let json = await auxiliaryQuery(server_address, user, password,
         `SELECT table, engine, total_rows, total_bytes FROM system.tables WHERE database = {database:String}
             ORDER BY table LIKE '.inner%', table`,
         '&param_database=' + encodeURIComponent(database),
-        !set_current, generation);
+        quiet, generation);
     if (!json) return false;
 
     if (request_num != load_tables_request_nums.get(container)) return false;
@@ -4036,13 +4141,6 @@ async function loadTables(server_address, user, password, database, container, s
     /// the table list of a row that is no longer open.
     if (is_current && !is_current()) return false;
 
-    /// A user click marks the database as current; only move the highlight if this is still
-    /// the user's latest selection, and never move it away from currentDatabase() on restore.
-    if (set_current && selection_num == current_selection_num) {
-        let current_elem = container.parentElement.querySelector('.current');
-        if (current_elem) current_elem.classList.remove('current');
-        container.firstChild.classList.add('current');
-    }
     let tables_elem = container.querySelector('.tables');
     while (tables_elem.firstChild) tables_elem.removeChild(tables_elem.firstChild);
 
@@ -4414,7 +4512,7 @@ let controller = null;
 /// Returns { format, reply, response_ok, is_table, is_raw, is_chart, is_image, is_error }.
 /// The caller is responsible for top-level UI (download buttons, history, favicon).
 /// `abortController` is an AbortController that can be used to cancel this query.
-async function postImpl(posted_request_num, query, targetResultEl, abortController, paramValuesSnapshot)
+async function postImpl(posted_request_num, query, targetResultEl, abortController, paramValuesSnapshot, query_database)
 {
     const user = user_elem.value;
     const password = password_elem.value;
@@ -4429,6 +4527,9 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
     /// We will put the result in the query cache, so it can be used when download is initiated later.
     /// But we don't use cached results, so the results that we get here, are always fresh.
     url += '&use_query_cache=1&enable_reads_from_query_cache=0&enable_writes_to_query_cache=1&query_cache_ttl=600&query_cache_nondeterministic_function_handling=save&query_cache_system_table_handling=ignore';
+
+    /// If the user selected a database in the panel, use it as the default database.
+    if (query_database) url += '&database=' + encodeURIComponent(query_database);
 
     for (const [name, value] of Object.entries(paramValuesSnapshot))
     {
@@ -4580,6 +4681,15 @@ async function postImpl(posted_request_num, query, targetResultEl, abortControll
 async function postSingle(posted_request_num, query, history_query_text, params_restore_pending)
 {
     const paramValuesSnapshot = resolveRunParams(params_restore_pending);
+    /// Snapshot the selected database for this run, so the request URL, the saved result
+    /// snapshot, and a later download all use the database the query actually ran against,
+    /// even if the panel selection changes while the query is in flight.
+    const query_database = selected_database;
+    /// Snapshot the connection this run uses too, so a later download reproduces the result
+    /// against the same server/user even if the connection is later switched (see the
+    /// `last_url_for_download`/`last_user_for_download` docs).
+    const query_url = url_elem.value;
+    const query_user = user_elem.value;
     last_query_start = performance.now();
 
     document.getElementById('download-div').style.display = 'none';
@@ -4589,7 +4699,7 @@ async function postSingle(posted_request_num, query, history_query_text, params_
     progressEl.start();
 
     controller = new AbortController();
-    const result = await postImpl(posted_request_num, query, resultEl, controller, paramValuesSnapshot);
+    const result = await postImpl(posted_request_num, query, resultEl, controller, paramValuesSnapshot, query_database);
 
     if (result.cancelled) return;
 
@@ -4614,6 +4724,9 @@ async function postSingle(posted_request_num, query, history_query_text, params_
                 data: result.reply.length > 100000 ? null : result.reply,
                 elapsed_ns: 1e6 * (performance.now() - last_query_start),
                 params: paramValuesSnapshot,
+                database: query_database,
+                url: query_url,
+                user: query_user,
             });
         }
         return;
@@ -4628,6 +4741,9 @@ async function postSingle(posted_request_num, query, history_query_text, params_
     document.getElementById('copy-div').style.display = result.is_raw ? 'block' : 'none';
     last_query_for_download = query;
     last_params_for_download = paramValuesSnapshot;
+    last_database_for_download = query_database;
+    last_url_for_download = query_url;
+    last_user_for_download = query_user;
 
     if (result.is_raw || result.is_image) {
         resultEl.elapsedNs = 1e6 * (performance.now() - last_query_start);
@@ -4655,6 +4771,9 @@ async function postSingle(posted_request_num, query, history_query_text, params_
         data: result.reply.length > 100000 ? null : result.reply,
         elapsed_ns: elapsed_ns,
         params: paramValuesSnapshot,
+        database: query_database,
+        url: query_url,
+        user: query_user,
     });
 }
 
@@ -4668,6 +4787,12 @@ let multiQueryControllers = [];
 async function postMulti(posted_request_num, parsed, params_restore_pending)
 {
     const paramValuesSnapshot = resolveRunParams(params_restore_pending);
+    /// Snapshot the selected database for this run (see `postImpl`); all statements run against it.
+    const query_database = selected_database;
+    /// Snapshot the connection too, so the saved result carries the server/user that produced it
+    /// (kept symmetric with `postSingle`; see `last_url_for_download`/`last_user_for_download`).
+    const query_url = url_elem.value;
+    const query_user = user_elem.value;
     last_query_start = performance.now();
 
     document.getElementById('download-div').style.display = 'none';
@@ -4757,7 +4882,7 @@ async function postMulti(posted_request_num, parsed, params_restore_pending)
         const promises = group.indices.map(i => {
             const ac = new AbortController();
             multiQueryControllers.push(ac);
-            return postImpl(posted_request_num, parsed[i].query, resultElements[i], ac, paramValuesSnapshot)
+            return postImpl(posted_request_num, parsed[i].query, resultElements[i], ac, paramValuesSnapshot, query_database)
                 .then(result => ({ index: i, result }));
         });
 
@@ -4821,6 +4946,9 @@ async function postMulti(posted_request_num, parsed, params_restore_pending)
         multi: multi,
         elapsed_ns: elapsed_ns,
         params: paramValuesSnapshot,
+        database: query_database,
+        url: query_url,
+        user: query_user,
     }, parsed[0].query);
 }
 
@@ -4989,6 +5117,14 @@ async function restoreFromHistory(state, token) {
     document.getElementById('copy-div').style.display = 'none';
     last_query_for_download = result.query || '';
     last_params_for_download = result.params || {};
+    /// Follows the PRODUCING database (snapshotted in the result), so a download after navigating
+    /// to this entry reproduces the displayed result even if the panel selection has since changed.
+    last_database_for_download = result.database || '';
+    /// Follows the PRODUCING connection likewise, so a download reproduces the result against the
+    /// server/user that produced it rather than the current live connection. Legacy entries saved
+    /// before the connection was snapshotted carry no `url`/`user`; fall back to the live values.
+    last_url_for_download = result.url ?? url_elem.value;
+    last_user_for_download = result.user ?? user_elem.value;
     query_area.value = state.query;
     query_area.dispatchEvent(new Event('input'));
     /// Graph detection keys off the producing query, so a snapshot still renders as a graph
@@ -5613,14 +5749,17 @@ async function persist() {
 
 /// ----- Browser history + URL ----------------------------------------------------
 
-/// Build the query-string parameters (user/run/url/param_*/tab) shared by history
-/// entries. Connection settings are global; the active tab name is appended so a
-/// shared URL can be reconciled against saved tabs on load.
+/// Build the query-string parameters (user/run/url/database/param_*/tab) shared by history
+/// entries. The active tab name is appended so a shared URL can be reconciled against saved tabs
+/// on load. The connection identity (`user`, `server_address`, `database`) is passed in rather
+/// than read from the live globals: a run-produced entry must carry the connection the query
+/// actually ran against — captured in the result snapshot — not whatever the panel/connection has
+/// since been switched to while the query was in flight (see `writeHistoryEntry`), so a shared or
+/// reloaded `run=1` URL reproduces the displayed result instead of replaying against a different
+/// database or server.
 /// `fromRun` marks an entry that a genuine run produced (see `writeHistoryEntry`).
-function buildHistoryParams(params, tabName, fromRun, colorModes) {
+function buildHistoryParams(params, tabName, fromRun, colorModes, user, server_address, database) {
     const out = [];
-    const user = user_elem.value;
-    const server_address = url_elem.value;
     if (user) out.push('user=' + encodeURIComponent(user));
     /// Only carry `run=1` for an entry whose query/params were produced by a genuine run and
     /// still match it (`fromRun`). `saveHistory` sets it on the run itself; the editor-only
@@ -5633,6 +5772,10 @@ function buildHistoryParams(params, tabName, fromRun, colorModes) {
     /// `DROP`/`INSERT`), because startup treats a `run=1` URL as authoritative.
     if (run_immediately && fromRun) out.push('run=1');
     if (server_address != location.origin) out.push('url=' + encodeURIComponent(server_address));
+    /// The selected database is a connection-scoped setting (like `user`/`url`): carry it so a
+    /// shared or reloaded link resolves unqualified table names against the same database, and an
+    /// auto-run `run=1` link reproduces the run instead of hitting the server default database.
+    if (database) out.push('database=' + encodeURIComponent(database));
     for (const [name, value] of Object.entries(params || {})) {
         /// Serialize every parameter, including empty strings: an empty value is valid for a
         /// String parameter and must be distinguishable from "absent" on load (read back with
@@ -5646,6 +5789,51 @@ function buildHistoryParams(params, tabName, fromRun, colorModes) {
     }
     if (tabName) out.push('tab=' + encodeURIComponent(tabName));
     return out;
+}
+
+/// Compare two server addresses for connection identity, tolerating cosmetic differences that
+/// address the same endpoint (a trailing slash, an explicit default port) while still separating
+/// endpoints that differ in the request target. Used by the history restore gate
+/// (`window.onpopstate`) so re-typing e.g. `http://h:8123` as `http://h:8123/` does not stop
+/// restoring an entry produced on the same server. The query string IS significant: the request URL
+/// is built by concatenating `url_elem.value` and preserving any existing `?...` (see `postImpl`),
+/// so `http://h:8123/?cluster=a` and `http://h:8123/?cluster=b` are different endpoints (a different
+/// cluster/namespace/settings) and must not share a restored `database=`. Relative addresses (e.g.
+/// `/clickhouse`) are resolved against the current page so they parse and normalize their trailing
+/// slash; both operands come from the same `url_elem.value` field, so this is symmetric. Falls back
+/// to an exact string compare when a value does not parse as a URL.
+function sameServerAddress(a, b) {
+    if (a === b) return true;
+    if (a == null || b == null) return false;
+    try {
+        const ua = new URL(a, location.href);
+        const ub = new URL(b, location.href);
+        return ua.protocol === ub.protocol
+            && ua.host === ub.host
+            && ua.pathname.replace(/\/+$/, '') === ub.pathname.replace(/\/+$/, '')
+            && ua.search === ub.search;
+    } catch (e) {
+        return false;
+    }
+}
+
+/// The effective user of a connection. The user can be given either in the explicit `user` field
+/// or embedded in the server URL's userinfo (`http://alice@host:8123/`), and the request sends the
+/// field value only when it is non-empty (see `postImpl`), otherwise the URL userinfo authenticates
+/// the request. The selected database is a namespace on (server, user), so the identity must fold in
+/// the userinfo user: `sameServerAddress` compares the endpoint (`host`, not the authority), so
+/// `http://alice@host:8123/` and `http://bob@host:8123/` look like the same server there and must be
+/// separated by their user. The field takes precedence over the userinfo, mirroring how the request
+/// is built. The userinfo may be percent-encoded, so decode it (falling back to the raw value on a
+/// malformed escape) before comparing.
+function effectiveConnectionUser(serverAddress, fieldUser) {
+    if (fieldUser) return fieldUser;
+    try {
+        const raw = new URL(serverAddress, location.href).username;
+        try { return decodeURIComponent(raw); } catch (e) { return raw; }
+    } catch (e) {
+        return '';
+    }
 }
 
 /// Write a browser-history entry + URL derived from the tab. The top-level query/params
@@ -5663,15 +5851,64 @@ function writeHistoryEntry(tab, titleForDoc, forceReplace, fromRun) {
     const sameTab = cur && cur.tabId === tab.id;
     const unchanged = sameTab && cur.query === tab.query;
 
+    /// The connection-scoped identity carried by this entry — the selected database, server address
+    /// and user, serialized into the URL and stamped into the state — must describe the connection
+    /// the entry is reproducible against. Three cases:
+    ///   - A run-produced entry (`fromRun`, i.e. carrying `run=1`) whose live connection STILL
+    ///     matches the connection the query ran against: use the producing snapshot verbatim so the
+    ///     `run=1` URL reloads/shares the exact producing query. The run resolves asynchronously, so
+    ///     the live values, though semantically equal here, may differ cosmetically.
+    ///   - A run-produced entry whose live connection or `selected_database` has since DIVERGED (the
+    ///     panel selection or the connection inputs were switched while the query was still in
+    ///     flight): describe the LIVE page instead, and drop `run=1` (below). Stamping the producing
+    ///     connection here would rewrite the current URL/history back to the old target, so reloading
+    ///     or sharing the finished link would silently discard the user's newer live edits and reopen
+    ///     the page on the wrong server/database. The producing connection is still kept in the result
+    ///     snapshot (`tab.result.{url,user,database}`) for rendering, download and Back/Forward
+    ///     restore, so nothing about the displayed result is lost.
+    ///   - An editor-only entry (`fromRun` false): no reproducible run, so use the live connection.
+    /// A legacy snapshot predating the url/user snapshot falls back to the live values (mirroring
+    /// `restoreFromHistory`).
+    const run_snapshot = fromRun ? tab.result : null;
+    /// Has the live target moved away from the connection/selection the query actually ran against?
+    /// Compared with the SAME semantic identity as the restore gate (`window.onpopstate`) and the
+    /// connection-change invalidation (`resetConnectionScopedState`): `sameServerAddress` +
+    /// `effectiveConnectionUser`, with the selected database a namespace on that pair. So a
+    /// cosmetic-only URL difference (a trailing slash, a default port) or a password-only change is
+    /// not a divergence, matching those gates.
+    const live_diverged = !!run_snapshot && (
+           (selected_database || null) !== (run_snapshot.database || null)
+        || !sameServerAddress(run_snapshot.url ?? url_elem.value, url_elem.value)
+        || effectiveConnectionUser(run_snapshot.url ?? url_elem.value, run_snapshot.user ?? user_elem.value)
+            !== effectiveConnectionUser(url_elem.value, user_elem.value));
+    const use_snapshot = !!run_snapshot && !live_diverged;
+    const entry_database = use_snapshot ? run_snapshot.database : selected_database;
+    const entry_server = use_snapshot ? (run_snapshot.url ?? url_elem.value) : url_elem.value;
+    const entry_user = use_snapshot ? (run_snapshot.user ?? user_elem.value) : user_elem.value;
+
     const state = {
         query: tab.query,
         params: tab.params,
         result: tab.result || null,
         tabId: tab.id,
         tabName: tab.title,
+        /// Stamp the connection identity (server address and user) this entry is reproducible against
+        /// (the producing connection for a matching run entry, the live one otherwise; see above) so
+        /// `window.onpopstate` can restore this entry's `database=` selection only while the live
+        /// connection still matches (see the restore gate there). These values survive a page
+        /// reload, unlike the earlier `connectionGeneration` counter, which reset to `0` on reload
+        /// and could then both restore a different connection's database and stop restoring the live
+        /// connection's. The password is deliberately never serialized (here or in the URL), so it
+        /// is not part of the identity: the selected database is a namespace on (server, user) and
+        /// survives re-authentication with a different password on the same server/user.
+        connectionServer: entry_server,
+        connectionUser: entry_user,
     };
     const title = "ClickHouse Query: " + (titleForDoc || tab.query);
-    const history_params = buildHistoryParams(tab.params, tab.title, fromRun, tab.result && tab.result.color_modes);
+    /// Drop `run=1` when the live connection diverged from the producing one: the displayed result
+    /// was produced against a different connection, so auto-running the live target on reload would
+    /// not reproduce it (and must not fire a write against the wrong server/database).
+    const history_params = buildHistoryParams(tab.params, tab.title, fromRun && !live_diverged, tab.result && tab.result.color_modes, entry_user, entry_server, entry_database);
     let history_url = window.location.pathname;
     if (history_params.length > 0) history_url += '?' + history_params.join('&');
     history_url += '#' + toBase64(tab.query);
@@ -5698,10 +5935,16 @@ function writeHistoryEntry(tab, titleForDoc, forceReplace, fromRun) {
 /// the tab is clean; a "Run selected" result stores only the selected statement, so it compares
 /// unequal to the full editor and conservatively drops the marker (its URL hash is the whole
 /// editor and could not reproduce that single-statement result anyway).
+/// The selected database is part of "what would re-run": a `run=1` URL also carries `database=`
+/// from the live selection, so if the panel selection has moved away from the database that
+/// produced the result, re-running would hit a different database. Drop the marker in that case
+/// (comparing normalized: an absent/empty selection means the server default), so a database-only
+/// selection change never leaves a shared/reloaded `run=1` link auto-running against the wrong one.
 function tabReflectsRun(tab) {
     return !!(tab && tab.result && tab.result.ran
         && tab.query === tab.result.query
-        && JSON.stringify(tab.params || {}) === JSON.stringify(tab.result.params || {}));
+        && JSON.stringify(tab.params || {}) === JSON.stringify(tab.result.params || {})
+        && (selected_database || null) === (tab.result.database || null));
 }
 
 /// Refresh the current browser-history entry in place from the given tab's captured editor
@@ -5743,6 +5986,15 @@ function saveHistory(stateData, titleForDoc) {
         /// from the editor text in tab.query); used for rendering/graph-detection/downloads.
         query: stateData.resultQuery ?? stateData.query,
         params: stateData.params,    /// the params that produced this result
+        /// The default database in effect when this result was produced, so navigating back to
+        /// this entry (or reloading its `run=1` URL) reproduces the run and download against the
+        /// same database rather than the current panel selection or the server default.
+        database: stateData.database,
+        /// The server address and user that produced this result, so a download after navigating
+        /// back to this entry reproduces it against the same connection even when the live
+        /// connection has since changed. The password is deliberately never stored in history.
+        url: stateData.url,
+        user: stateData.user,
         format: stateData.format,
         ok: stateData.ok,
         data: stateData.data,
@@ -5824,6 +6076,42 @@ window.onpopstate = function(event) {
     /// newer entry that `writeHistoryEntry` last recorded, not at this one).
     tab.lastSavedQuery = event.state.query;
     if (event.state.params) tab.params = event.state.params;
+    /// Restore the connection-scoped selected database from the navigated URL — but ONLY when the
+    /// entry still belongs to the CURRENT connection. Connection settings (server address, user and
+    /// password) are global and are deliberately NOT restored by Back/Forward, so importing an
+    /// entry's database into a different live connection would point the next run at a database that
+    /// may not exist there (e.g. replaying a server-B entry's `database=` against server A). Match on
+    /// the entry's stamped server address and user (`writeHistoryEntry`) — a durable identity that
+    /// survives a reload and never collides across connections, unlike the earlier process-local
+    /// `connectionGeneration` counter (it reset to `0` on reload, so afterwards it could both restore
+    /// a different connection's database into the live connection and stop restoring the live
+    /// connection's own entries). The user is compared as an EFFECTIVE user
+    /// (`effectiveConnectionUser`) that folds in any userinfo embedded in the server URL, so
+    /// `http://alice@host:8123/` and `http://bob@host:8123/` with an empty user field are kept
+    /// distinct even though `sameServerAddress` sees the same endpoint; without this a Back/Forward
+    /// could restore one user's selection into another user's session on the same host. Server
+    /// addresses are compared via `sameServerAddress`, tolerating
+    /// cosmetic differences (a trailing slash, a default port) but keeping the query string
+    /// significant, since it is part of the request target (a different cluster/namespace/settings).
+    /// The password is never part of the identity — it is never serialized and is unknowable after a
+    /// reload — so a same server/user entry restores its database even across a password change: the
+    /// selected database is a namespace on (server, user), and wrong credentials fail loud on the next
+    /// run rather than exposing another server's data. An entry with no stamp (written before this
+    /// code) fails the check and is left untouched — the safe direction, since we cannot confirm it
+    /// belongs to the live connection.
+    /// `location` already reflects the navigated entry here (and after the restamp above); an absent
+    /// `database=` means the server default.
+    if (event.state.connectionServer !== undefined
+        && sameServerAddress(event.state.connectionServer, url_elem.value)
+        && effectiveConnectionUser(event.state.connectionServer, event.state.connectionUser)
+            === effectiveConnectionUser(url_elem.value, user_elem.value)) {
+        selected_database = new URL(location.href).searchParams.get('database');
+        /// The gate above confirmed the entry belongs to the live connection, so record it as the
+        /// connection this restored selection belongs to (keeps `resetConnectionScopedState`'s later
+        /// identity comparison meaningful after a history navigation).
+        stampSelectedDatabaseConnection();
+        applySelectedDatabaseHighlight();
+    }
     /// Adopt the entry's result snapshot (its own producing query/params), or clear it. This
     /// avoids leaving a stale snapshot attached to a different query. Modern entries nest the
     /// snapshot under `result`; legacy flat entries (predating per-tab state) store the produced
@@ -5839,6 +6127,7 @@ window.onpopstate = function(event) {
             ran: true,
             query: flat.query,
             params: flat.params || {},
+            database: flat.database,
             format: flat.format,
             ok: flat.ok,
             data: flat.data ?? null,
@@ -7090,12 +7379,46 @@ function resetConnectionScopedState() {
     completionWords = [];
     closeCompletions();
     opened_databases.clear();
+    /// The selected database is a namespace on the SEMANTIC connection identity
+    /// (`sameServerAddress` + `effectiveConnectionUser`) — the same identity the `window.onpopstate`
+    /// restore gate uses. This handler fires on every `input` in a connection field, including edits
+    /// that do NOT change that identity: a cosmetic URL normalization (a trailing slash or a default
+    /// port — the query string stays significant) or a password-only change (the password is
+    /// authentication, not part of the resource identity). Dropping the selection then would retarget
+    /// the next unqualified `Run` to the server default while history navigation still treats the
+    /// entry as valid — the two would disagree. So clear it only when the identity actually changed
+    /// relative to where it was chosen (`selected_database_connection`); keep it otherwise. An unset
+    /// stamp (no selection) fails the check the safe way, matching the previous unconditional clear.
+    const identity_changed = selected_database_connection === null
+        || !sameServerAddress(selected_database_connection.server, url_elem.value)
+        || effectiveConnectionUser(selected_database_connection.server, selected_database_connection.user)
+            !== effectiveConnectionUser(url_elem.value, user_elem.value);
+    const cleared_selection = selected_database !== null && identity_changed;
+    if (cleared_selection) {
+        selected_database = null;
+        selected_database_connection = null;
+    }
+    server_current_database = null;
     /// A panel that is already open keeps showing the previous connection's databases, and every
     /// row handler closes over the url/user/password captured when the list was loaded, so
     /// clicking a row (or its refresh button) would keep querying the previous server. Close the
     /// panel so it is rebuilt against the new connection on the next open; this also detaches the
     /// rows, dropping any in-flight table load through its `isConnected` check.
     if (databases_toggle.dataset['opened']) closeDatabases();
+    /// Clearing `selected_database` above only touched memory: the current history entry and URL may
+    /// still carry the old `database=` (and its `run=1` marker), so a reload or a copied link would
+    /// immediately resurrect the selection we just invalidated (and possibly auto-run it against the
+    /// new connection). Restamp the current entry from the active tab exactly as
+    /// `commitSelectedDatabase` does — `buildHistoryParams` now emits no `database=`, and
+    /// `tabReflectsRun` drops `run=1` because the cleared selection no longer matches the database
+    /// that produced the shown result — so both are gone the moment the connection changes. Only when
+    /// a selection was actually cleared (not when it was kept because the identity was unchanged, nor
+    /// when none was selected), so an edit that keeps the selection leaves its `database=`/`run=1`
+    /// intact and typing in a connection field on a page with none selected never churns history.
+    if (cleared_selection) {
+        captureActiveTab();
+        refreshCurrentHistoryEntry(getActiveTab());
+    }
 }
 
 [url_elem, user_elem, password_elem].forEach(el => el.addEventListener('input', resetConnectionScopedState));
@@ -8159,6 +8482,20 @@ document.getElementById('copy-div').addEventListener('click', function() {
 // Download functionality
 let last_query_for_download = '';
 let last_params_for_download = {};
+/// The default database that produced the downloadable result (snapshotted at run time and on
+/// restore), so Download stays tied to the displayed result even if the panel selection changes.
+let last_database_for_download = '';
+/// The server address and user that produced the downloadable result, snapshotted alongside the
+/// query/params/database (at run time and on history restore) so Download reproduces the shown
+/// result against the connection that produced it, not the current live connection: after running
+/// on one server and then switching the connection — or navigating Back to an entry produced on
+/// another server while the live connection stays elsewhere — Download would otherwise re-run the
+/// query on the live server and could export different data than the result on screen. The
+/// password is intentionally not snapshotted (it must never be stored in browser history); the
+/// live password is used, so a mismatched connection surfaces as a visible authentication error
+/// rather than silently exporting data from the wrong server.
+let last_url_for_download = '';
+let last_user_for_download = '';
 
 // Toggle download dropdown
 document.getElementById('download-div').addEventListener('click', function(e) {
@@ -8281,10 +8618,15 @@ document.getElementById('download-button').addEventListener('click', async funct
 
     const extension = formatExtensions[format] || format.toLowerCase();
 
-    // Get current values
-    const user = user_elem.value;
+    // Reproduce the shown result against the connection that produced it, not the current live
+    // connection: after switching servers (or navigating Back to an entry produced elsewhere),
+    // the live connection may differ from the one behind the visible result. The password is not
+    // snapshotted (never stored in history), so the live password is used — a mismatched
+    // connection then surfaces as a visible authentication error rather than silently exporting
+    // data from the wrong server.
+    const user = last_user_for_download;
     const password = password_elem.value;
-    const server_address = url_elem.value;
+    const server_address = last_url_for_download || url_elem.value;
     const query = last_query_for_download;
 
     if (!query) {
@@ -8302,6 +8644,7 @@ document.getElementById('download-button').addEventListener('click', async funct
         '&http_response_headers=' + encodeURIComponent(`{'Content-Disposition':'attachment; filename="result.${encodeURIComponent(extension)}"'}`);
     if (user) url += '&user=' + encodeURIComponent(user);
     if (password) url += '&password=' + encodeURIComponent(password);
+    if (last_database_for_download) url += '&database=' + encodeURIComponent(last_database_for_download);
 
     for (const [name, value] of Object.entries(last_params_for_download))
     {
