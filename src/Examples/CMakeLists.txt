@@ -83,6 +83,8 @@ endif()
 if (OS_LINUX)
     list(APPEND EXAMPLES_SOURCES ../Common/examples/thread_creation_latency.cpp)
     list(APPEND EXAMPLES_SOURCES ../Common/examples/memory_statistics_os_perf.cpp)
+    # Uses sched_getcpu() and rseq, both Linux-only.
+    list(APPEND EXAMPLES_SOURCES ../Common/examples/rseq_vs_atomic_benchmark.cpp)
 endif()
 
 if (ENABLE_HIVE)
@@ -129,6 +131,9 @@ if (TARGET ch_contrib::icu)
 endif()
 if (TARGET ch_contrib::hdfs)
     target_link_libraries(clickhouse-examples PRIVATE ch_contrib::hdfs)
+endif()
+if (TARGET ch_contrib::librseq)
+    target_link_libraries(clickhouse-examples PRIVATE ch_contrib::librseq)
 endif()
 
 target_link_libraries(clickhouse-examples PRIVATE ch_contrib::abseil_swiss_tables ch_contrib::cityhash ch_contrib::farmhash ch_contrib::lz4 ch_contrib::metrohash ch_contrib::pdqsort ch_contrib::sparsehash ch_contrib::zlib)
