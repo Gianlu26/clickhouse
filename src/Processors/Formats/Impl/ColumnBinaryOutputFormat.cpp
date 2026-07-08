@@ -1,0 +1,181 @@
+#include <Processors/Formats/Impl/ColumnBinaryOutputFormat.h>
+
+#include <Core/Block.h>
+#include <Processors/Port.h>
+#include <Formats/FormatFactory.h>
+#include <Formats/FormatSettings.h>
+
+#include <Columns/ColumnConst.h>
+#include <Columns/ColumnNullable.h>
+
+#include <Common/typeid_cast.h>
+#include <Common/Exception.h>
+#include <Formats/ColumnarV1Wire.h>
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int INCORRECT_DATA;
+}
+
+// TODO(ColumnBinary settings): add a FormatSettings knob for diagnostics/benchmarking:
+//   column_binary_disable_preallocation  — return std::nullopt here to fall through to
+//     CH's normal heap-allocation path (eliminates the conservative-size scan entirely;
+//     useful to measure the overhead of the two-phase layout vs. a plain WriteBuffer).
+
+std::optional<uint64_t> ColumnBinaryOutputFormat::precomputeSerializedSize(const Block & block, size_t rows) const
+{
+    if (disable_preallocation_)
+        return std::nullopt;
+
+    if (rows == 0 || block.columns() == 0)
+        return std::nullopt;
+
+    const uint64_t hdr_desc_size = ColumnarV1::COLUMNAR_HEADER_BYTES + block.columns() * ColumnarV1::COLUMNAR_DESC_BYTES;
+    uint64_t cursor = hdr_desc_size;
+
+    for (size_t i = 0; i < block.columns(); ++i)
+    {
+        const IColumn & raw_col = *block.getByPosition(i).column;
+        bool is_const = isColumnConst(raw_col);
+        const IColumn * actual = is_const
+            ? &static_cast<const ColumnConst &>(raw_col).getDataColumn()
+            : &raw_col;
+        bool is_nullable = typeid_cast<const ColumnNullable *>(actual) != nullptr;
+        uint32_t col_rows = is_const ? 1u : static_cast<uint32_t>(rows);
+
+        ColumnarV1::ColDescriptor desc{};
+        cursor = ColumnarV1::buildColDescriptor(actual, is_const, is_nullable, col_rows, cursor, desc);
+    }
+
+    // Callers that preallocate straight from this return value (e.g. the buffered WASM guest
+    // buffer) would otherwise allocate an oversized buffer before consume()'s equivalent check
+    // ever runs. Throw here too so an oversized frame is rejected before any allocation happens,
+    // not only before the actual write.
+    // 0 is the pre-existing-setting compatibility fallback and means "no cap", not a literal
+    // zero-byte limit — see the matching check in consume() below.
+    if (max_frame_size_ != 0 && cursor - hdr_desc_size > max_frame_size_)
+        throw Exception(ErrorCodes::INCORRECT_DATA,
+            "ColumnBinary: frame data size {} exceeds column_binary_max_frame_size limit {}",
+            cursor - hdr_desc_size, max_frame_size_);
+
+    return cursor;
+}
+
+void ColumnBinaryOutputFormat::consume(Chunk chunk)
+{
+    if (!chunk)
+        return;
+
+    uint32_t num_rows = static_cast<uint32_t>(chunk.getNumRows());
+    uint32_t num_cols = static_cast<uint32_t>(std::min<size_t>(chunk.getNumColumns(), header_->columns()));
+
+    // Layout pass: build descriptors (compute offsets and total size).
+    const uint64_t hdr_desc_size = ColumnarV1::COLUMNAR_HEADER_BYTES + num_cols * ColumnarV1::COLUMNAR_DESC_BYTES;
+    uint64_t cursor = hdr_desc_size;
+
+    std::vector<ColumnarV1::ColDescriptor> descs(num_cols);
+    for (uint32_t i = 0; i < num_cols; ++i)
+    {
+        const IColumn & raw_col = *chunk.getColumns()[i];
+        bool is_const = isColumnConst(raw_col);
+        const IColumn * actual = is_const
+            ? &static_cast<const ColumnConst &>(raw_col).getDataColumn()
+            : &raw_col;
+        bool is_nullable = typeid_cast<const ColumnNullable *>(actual) != nullptr;
+        uint32_t col_rows = is_const ? 1u : num_rows;
+        cursor = ColumnarV1::buildColDescriptor(actual, is_const, is_nullable, col_rows, cursor, descs[i]);
+    }
+
+    // Mirror ColumnBinaryInputFormat's read-side check: reject before allocating/writing
+    // rather than emitting a frame the same setting would refuse to read back. 0 means
+    // "no cap" (the pre-existing-setting compatibility fallback), not a zero-byte limit.
+    if (max_frame_size_ != 0 && cursor - hdr_desc_size > max_frame_size_)
+        throw Exception(ErrorCodes::INCORRECT_DATA,
+            "ColumnBinary: frame data size {} exceeds column_binary_max_frame_size limit {}",
+            cursor - hdr_desc_size, max_frame_size_);
+
+    // Get write destination: use the pre-allocated region in out when available,
+    // otherwise fall back to a temporary buffer (e.g. when the caller did not
+    // pre-allocate via precomputeSerializedSize, such as in tests or the legacy
+    // IOutputFormat::write() compatibility path).
+    std::vector<uint8_t> tmp_buf;
+    uint8_t * buf = nullptr;
+    bool use_prealloc = !disable_preallocation_ && out.available() >= cursor;
+    if (!use_prealloc)
+    {
+        tmp_buf.resize(cursor);
+        buf = tmp_buf.data();
+    }
+    else
+    {
+        // Unlike tmp_buf (std::vector::resize value-initializes to 0), the
+        // WriteBuffer's internal buffer is not zeroed. Alignment padding gaps
+        // between COL_COMPLEX/COL_VARIANT sub-blocks are intentionally never
+        // written by writeColData, so they must be zeroed here to avoid
+        // leaking uninitialized memory into the output stream.
+        buf = reinterpret_cast<uint8_t *>(out.position());
+        std::memset(buf, 0, cursor);
+    }
+
+    // Write header and descriptor table.
+    std::memcpy(buf,     &num_rows, 4);
+    std::memcpy(buf + 4, &num_cols, 4);
+    std::memcpy(buf + ColumnarV1::COLUMNAR_HEADER_BYTES,
+                descs.data(),
+                num_cols * ColumnarV1::COLUMNAR_DESC_BYTES);
+
+    // Write column data.
+    std::span<uint8_t> buf_span{buf, cursor};
+    for (uint32_t i = 0; i < num_cols; ++i)
+    {
+        const IColumn & raw_col = *chunk.getColumns()[i];
+        bool is_const = isColumnConst(raw_col);
+        const IColumn * actual = is_const
+            ? &static_cast<const ColumnConst &>(raw_col).getDataColumn()
+            : &raw_col;
+        bool is_nullable = typeid_cast<const ColumnNullable *>(actual) != nullptr;
+        uint32_t col_rows = is_const ? 1u : num_rows;
+        ColumnarV1::writeColData(actual, is_nullable, col_rows, descs[i], buf_span);
+    }
+
+    if (!use_prealloc)
+        out.write(reinterpret_cast<char *>(buf), cursor);
+    else
+        out.position() += cursor;
+}
+
+ColumnBinaryOutputFormat::ColumnBinaryOutputFormat(WriteBuffer & out_, SharedHeader header,
+                                                   bool disable_preallocation,
+                                                   UInt64 max_frame_size)
+    : IOutputFormat(header, out_)
+    , header_(header)
+    , disable_preallocation_(disable_preallocation)
+    , max_frame_size_(max_frame_size)
+{
+    // Reject unsupported signatures (nested Nullable/Variant, Map, >8-byte fixed-width
+    // types) here so callers find out at format construction, not on the first block.
+    for (const auto & col : header_->getColumnsWithTypeAndName())
+        ColumnarV1::validateColumnarV1SupportedType(col.type);
+}
+
+void registerOutputFormatColumnBinary(FormatFactory & factory)
+{
+    factory.registerOutputFormat("ColumnBinary", [](
+        WriteBuffer & buf,
+        const Block & sample,
+        const FormatSettings & format_settings,
+        FormatFilterInfoPtr /*format_filter_info*/)
+    {
+        return std::make_shared<ColumnBinaryOutputFormat>(
+            buf,
+            std::make_shared<const Block>(sample),
+            format_settings.column_binary.disable_preallocation,
+            format_settings.column_binary.max_frame_size);
+    });
+    factory.markOutputFormatSupportsParallelFormatting("ColumnBinary");
+}
+
+}

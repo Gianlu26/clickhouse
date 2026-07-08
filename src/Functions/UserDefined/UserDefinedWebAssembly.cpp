@@ -1,4 +1,5 @@
 #include <Functions/UserDefined/UserDefinedWebAssembly.h>
+#include <Formats/ColumnarV1Wire.h>
 #include <Functions/UserDefined/UserDefinedWebAssemblyScriptAbi.h>
 #include <Functions/UserDefined/UserDefinedWebAssemblyTypeHelpers.h>
 
@@ -6,9 +7,18 @@
 #include <base/hex.h>
 
 #include <Columns/ColumnVector.h>
+#include <Columns/ColumnArray.h>
+#include <Columns/ColumnConst.h>
+#include <Columns/ColumnString.h>
+#include <Columns/ColumnNullable.h>
+#include <Columns/ColumnMap.h>
+#include <Columns/ColumnLowCardinality.h>
+#include <Columns/ColumnVariant.h>
+#include <DataTypes/DataTypeNullable.h>
 
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeTuple.h>
+#include <DataTypes/DataTypeString.h>
 #include <Columns/ColumnTuple.h>
 
 #include <Functions/IFunction.h>
@@ -26,6 +36,7 @@
 #include <Parsers/ASTCreateWasmFunctionQuery.h>
 
 #include <Interpreters/castColumn.h>
+#include <IO/NullWriteBuffer.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <IO/WriteBufferFromStringWithMemoryTracking.h>
 
@@ -61,6 +72,7 @@ namespace DB
 {
 
 using namespace WebAssembly;
+using namespace ColumnarV1;
 
 namespace Setting
 {
@@ -237,7 +249,18 @@ public:
         const auto * raw_buffer_ptr = raw_buffer_span.data();
         auto ptr = loadFromWasmMemory<WasmPtr>(raw_buffer_ptr);
         auto size = loadFromWasmMemory<WasmSizeT>(raw_buffer_ptr + sizeof(WasmPtr));
+
+        if (size > 0 && ptr == 0)
+            throw Exception(ErrorCodes::WASM_ERROR,
+                "WebAssembly buffer returned null data pointer with size {}", size);
+
         return compartment->getMemory(ptr, size);
+    }
+
+    WasmPtr reallocBuffer(WasmPtr handle, WasmSizeT new_size) const override
+    {
+        return compartment->invoke<WasmPtr>(
+            "clickhouse_reallocate_buffer", {handle, new_size}, stop_token);
     }
 
 private:
@@ -252,6 +275,24 @@ public:
     explicit UserDefinedWebAssemblyFunctionBufferedV1(Args &&... args) : UserDefinedWebAssemblyFunction(std::forward<Args>(args)...)
     {
         checkSignature();
+        serialization_format = settings.getValue("serialization_format").safeGet<String>();
+        Block input_header;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            String col_name = !argument_names[i].empty() ? argument_names[i] : fmt::format("arg{}", i);
+            input_header.insert(ColumnWithTypeAndName(arguments[i], col_name));
+        }
+        // Built once, with default FormatSettings, purely for its constructor's side effect:
+        // it validates argument types eagerly when serialization_format is ColumnBinary (see
+        // ColumnBinaryOutputFormat's constructor) instead of deferring to the first call.
+        // executeOnBlock below builds its own format from the query's actual Context for the
+        // real precompute/serialize work, since this one's default settings would silently
+        // diverge from whatever the query actually configured.
+        probe_format = FormatFactory::instance().getOutputFormatWithDefaultSettings(serialization_format, probe_null_wb, input_header);
+        // The result type is only read back lazily on the first call, so validate it eagerly
+        // here too.
+        if (serialization_format == "ColumnBinary")
+            validateColumnarV1SupportedType(result_type);
     }
 
     void checkFunction(const WasmFunctionDeclaration & expected) const
@@ -297,8 +338,6 @@ public:
     {
         ProfileEventTimeIncrement<Microseconds> timer_execute(ProfileEvents::WasmTotalExecuteMicroseconds);
 
-        String format_name = settings.getValue("serialization_format").safeGet<String>();
-
         if (num_rows == 0)
             return result_type->createColumn();
         if (num_rows >= std::numeric_limits<WasmSizeT>::max())
@@ -310,24 +349,52 @@ public:
         if (!block.empty())
         {
             ProfileEventTimeIncrement<Microseconds> timer_serialize(ProfileEvents::WasmSerializationMicroseconds);
-            StringWithMemoryTracking input_data;
 
+            // Build a fresh probe from the query's actual Context here rather than reusing
+            // probe_format (built once at construction with FormatFactory's default
+            // FormatSettings, kept only for its early argument-type-validation side effect):
+            // otherwise this precompute/allocate fast path silently ignores per-query settings
+            // like column_binary_disable_preallocation while the real `out` format below
+            // correctly picks them up from context, so the two could disagree on whether/how
+            // to serialize. A local NullWriteBuffer (not the probe_null_wb member) avoids a
+            // data race if this const method is called concurrently for the same instance.
+            NullWriteBuffer local_probe_wb;
+            auto probe = context->getOutputFormat(serialization_format, local_probe_wb, block.cloneEmpty());
+            std::optional<uint64_t> precomputed = probe->precomputeSerializedSize(block, num_rows);
+
+            if (precomputed)
             {
-                WriteBufferFromStringWithMemoryTracking buf(input_data);
-                auto out = context->getOutputFormat(format_name, buf, block.cloneEmpty());
-                formatBlock(out, block);
+                wasm_data = allocateInWasmMemory(wmm.get(), *precomputed);
+                auto wasm_mem = wasm_data.getMemoryView();
+                WriteBufferFromPointer wb(reinterpret_cast<char *>(wasm_mem.data()), *precomputed);
+                auto out = context->getOutputFormat(serialization_format, wb, block.cloneEmpty());
+                // write()+finalize() instead of formatBlock(): formatBlock calls flush()
+                // which triggers out.next() — fatal for WriteBufferFromPointer.
+                // auto_flush defaults to false so neither write() nor finalize() flush.
+                out->write(block);
+                out->finalize();
+                wb.cancel();
             }
-
-            wasm_data = allocateInWasmMemory(wmm.get(), input_data.size());
-            auto wasm_mem = wasm_data.getMemoryView();
-
-            if (wasm_mem.size() != input_data.size())
-                throw Exception(ErrorCodes::WASM_ERROR,
-                    "Cannot allocate buffer of size {}, got {} "
-                    "Maybe '{}' function implementation in WebAssembly module is incorrect",
-                    input_data.size(), wasm_mem.size(), WasmMemoryManagerV01::allocate_function_name);
-
-            std::copy(input_data.data(), input_data.data() + input_data.size(), wasm_mem.begin());
+            else
+            {
+                // Fallback: serialize into a CH-side String, then copy into WASM memory.
+                // WriteBufferForWasmMemory (zero-copy path) cannot be used here because it
+                // invokes clickhouse_create_buffer in the WASM compartment during construction,
+                // which crashes during constant-folding dry-run (executeImplDryRun).
+                StringWithMemoryTracking input_data;
+                {
+                    WriteBufferFromStringWithMemoryTracking buf(input_data);
+                    auto out = context->getOutputFormat(serialization_format, buf, block.cloneEmpty());
+                    formatBlock(out, block);
+                }
+                wasm_data = allocateInWasmMemory(wmm.get(), input_data.size());
+                auto wasm_mem = wasm_data.getMemoryView();
+                if (wasm_mem.size() != input_data.size())
+                    throw Exception(ErrorCodes::WASM_ERROR,
+                        "Cannot allocate WASM buffer of size {}, got {}",
+                        input_data.size(), wasm_mem.size());
+                std::copy(input_data.data(), input_data.data() + input_data.size(), wasm_mem.begin());
+            }
         }
 
         auto result_ptr = compartment->invoke<WasmPtr>(function_name, {wasm_data.getHandle(), static_cast<WasmSizeT>(num_rows)}, stop_token);
@@ -343,7 +410,7 @@ public:
         Block result_header({ColumnWithTypeAndName(result_type->createColumn(), result_type, "result")});
 
         auto pipeline = QueryPipeline(
-            Pipe(context->getInputFormat(format_name, inbuf, result_header, /* max_block_size */ DBMS_DEFAULT_BUFFER_SIZE)));
+            Pipe(context->getInputFormat(serialization_format, inbuf, result_header, /* max_block_size */ DBMS_DEFAULT_BUFFER_SIZE)));
         readSingleBlock(std::make_unique<PullingPipelineExecutor>(pipeline), result_header);
 
         if (result_header.columns() != 1 || result_header.rows() != num_rows)
@@ -356,6 +423,206 @@ public:
         auto result_columns = result_header.mutateColumns();
         return std::move(result_columns[0]);
     }
+
+private:
+    String serialization_format;
+    NullWriteBuffer probe_null_wb;
+    OutputFormatPtr probe_format;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COLUMNAR_V1 ABI
+//
+// Wire format (all offsets are byte offsets from the buffer start):
+//
+//   BufHeader (8 bytes): num_rows:u32, num_cols:u32
+//   ColDescriptor[num_cols] (40 bytes each):
+//     type:u64, null_offset:u64, offsets_offset:u64, data_offset:u64, data_size:u64
+//   Data blocks at the described offsets.
+//
+//   type bits: ColType (0-6) | COL_IS_NULLABLE (0x20) | COL_IS_CONST (0x80)
+//
+//   COL_BYTES  (0): start-based u64 offsets[rows+1] + chars (no null terminators)
+//   COL_FIXED8 (1): u8[rows]
+//   COL_FIXED16(2): u16[rows]
+//   COL_FIXED64(4): u64/f64[rows]
+//   Any type | COL_IS_NULLABLE: null_map[rows] at null_offset, then column data
+//
+// The WASM export is <function_name>_col(i32 buf_handle, i32 num_rows) -> i32.
+// The caller (CH) allocates the input buffer with clickhouse_create_buffer,
+// fills it, then invokes the function.  The function returns a handle to an
+// output buffer (same layout, 1 column) which CH reads and frees.
+// ─────────────────────────────────────────────────────────────────────────────
+
+class UserDefinedWebAssemblyFunctionColumnarV1 : public UserDefinedWebAssemblyFunction
+{
+public:
+    template <typename... Args>
+    explicit UserDefinedWebAssemblyFunctionColumnarV1(Args &&... args)
+        : UserDefinedWebAssemblyFunction(std::forward<Args>(args)...)
+    {
+        // WASM export name matches the registered function name directly
+        col_function_name = function_name;
+        checkSignature();
+        // Reject unsupported argument/result signatures at CREATE FUNCTION time rather
+        // than on the first call: see validateColumnarV1SupportedType for the exact list.
+        for (const auto & arg : arguments)
+            validateColumnarV1SupportedType(arg);
+        validateColumnarV1SupportedType(result_type);
+    }
+
+    // Direct columnar execution — bypasses RowBinary batching.
+    // Called from FunctionUserDefinedWasm::executeImpl() for ColumnarV1 functions.
+    MutableColumnPtr executeColumnar(
+        WebAssembly::WasmCompartment * compartment,
+        const ColumnsWithTypeAndName & cols,
+        size_t input_rows_count,
+        ContextPtr,
+        StopToken stop_token) const
+    {
+        ProfileEventTimeIncrement<Microseconds> timer(ProfileEvents::WasmTotalExecuteMicroseconds);
+
+        if (input_rows_count == 0)
+            return result_type->createColumn();
+
+        if (input_rows_count >= std::numeric_limits<uint32_t>::max())
+            throw Exception(ErrorCodes::TOO_LARGE_STRING_SIZE, "Too large number of rows: {}", input_rows_count);
+
+        // ── Build the columnar input buffer ──────────────────────────────────
+        const uint32_t num_cols = static_cast<uint32_t>(cols.size());
+        uint64_t cursor = COLUMNAR_HEADER_BYTES + num_cols * COLUMNAR_DESC_BYTES;
+
+        std::vector<ColDescriptor> descs(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS
+        std::vector<const IColumn *> inner_cols(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS
+        std::vector<bool> is_const_flags(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS
+        std::vector<bool> is_nullable_flags(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS
+        std::vector<uint32_t> row_counts(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS
+        std::vector<ColumnPtr> casted_columns(num_cols); // STYLE_CHECK_ALLOW_STD_CONTAINERS -- keeps casted columns alive through writeColData below
+
+        for (uint32_t ci = 0; ci < num_cols; ++ci)
+        {
+            // Cast to the declared argument type: getReturnTypeImpl accepts numeric
+            // coercions (i32->i64, int->float, ...), but the wire only encodes a coarse
+            // width class (COL_FIXED8/16/32/64), not the declared width/signedness. Without
+            // this cast, a declared UInt64 argument passed as an actual UInt8 would still
+            // serialize as 1 byte, and the guest's get_u64-style reader would read past it.
+            //
+            // getReturnTypeImpl also accepts a genuinely Nullable(T) argument against a
+            // plain declared T (COLUMNAR_V1 derives is_nullable from the runtime column
+            // below, so it round-trips this correctly) -- but casting straight to the
+            // non-nullable declared type here would insert NULLs into an ordinary column
+            // and throw on the first real NULL. Cast to Nullable(declared type) instead
+            // whenever the actual argument is nullable, to fix the width/coercion while
+            // still preserving the null map for the is_nullable detection below.
+            const DataTypePtr & declared_arg_type = arguments[ci];
+            DataTypePtr target_type = (cols[ci].type->isNullable() && !declared_arg_type->isNullable())
+                ? makeNullable(declared_arg_type)
+                : declared_arg_type;
+            casted_columns[ci] = cols[ci].type->equals(*target_type)
+                ? cols[ci].column
+                : castColumn(cols[ci], target_type);
+            const IColumn * col = casted_columns[ci].get();
+            bool is_const = false;
+
+            if (const auto * cc = typeid_cast<const ColumnConst *>(col))
+            {
+                col = &cc->getDataColumn();
+                is_const = true;
+            }
+
+            bool is_nullable = typeid_cast<const ColumnNullable *>(col) != nullptr;
+            uint32_t nrows = is_const ? 1u : static_cast<uint32_t>(input_rows_count);
+
+            is_const_flags[ci] = is_const;
+            is_nullable_flags[ci] = is_nullable;
+            inner_cols[ci] = col;
+            row_counts[ci] = nrows;
+
+            cursor = buildColDescriptor(col, is_const, is_nullable, nrows, cursor, descs[ci]);
+        }
+
+        uint64_t total_buf_size = cursor;
+
+        // ── Allocate buffer in WASM memory ───────────────────────────────────
+        {
+            ProfileEventTimeIncrement<Microseconds> timer_ser(ProfileEvents::WasmSerializationMicroseconds);
+
+            auto wmm = std::make_unique<WasmMemoryManagerV01>(compartment, stop_token);
+            WasmMemoryGuard wasm_input = allocateInWasmMemory(wmm.get(), total_buf_size);
+            auto wasm_mem = wasm_input.getMemoryView();
+
+            // Write header
+            uint32_t n_rows32 = static_cast<uint32_t>(input_rows_count);
+            std::memcpy(wasm_mem.data(),     &n_rows32,  4);
+            std::memcpy(wasm_mem.data() + 4, &num_cols,  4);
+
+            // Write descriptors
+            for (uint32_t ci = 0; ci < num_cols; ++ci)
+                std::memcpy(wasm_mem.data() + COLUMNAR_HEADER_BYTES + ci * COLUMNAR_DESC_BYTES,
+                            &descs[ci], COLUMNAR_DESC_BYTES);
+
+            // Write column data
+            for (uint32_t ci = 0; ci < num_cols; ++ci)
+                writeColData(inner_cols[ci], is_nullable_flags[ci], row_counts[ci],
+                             descs[ci], wasm_mem);
+
+            // ── Invoke WASM ──────────────────────────────────────────────────
+            auto result_ptr = compartment->invoke<WasmPtr>(
+                col_function_name,
+                {wasm_input.getHandle(), static_cast<WasmSizeT>(input_rows_count)},
+                stop_token);
+
+            if (result_ptr == 0)
+                throw Exception(ErrorCodes::WASM_ERROR,
+                    "COLUMNAR_V1 function '{}' returned nullptr", col_function_name);
+
+            WasmMemoryGuard result_guard(wmm.get(), result_ptr);
+
+            // ── Read output ──────────────────────────────────────────────────
+            {
+                ProfileEventTimeIncrement<Microseconds> timer_de(ProfileEvents::WasmDeserializationMicroseconds);
+                auto out_view = result_guard.getMemoryView();
+                return readColumnarOutput(
+                    {out_view.data(), out_view.size()},
+                    result_type,
+                    input_rows_count);
+            }
+        }
+    }
+
+    // executeOnBlock is required by the base class but unused for ColumnarV1
+    // (FunctionUserDefinedWasm calls executeColumnar directly).
+    MutableColumnPtr executeOnBlock(
+        WebAssembly::WasmCompartment * compartment,
+        const Block & block,
+        ContextPtr context,
+        size_t num_rows,
+        StopToken stop_token) const override
+    {
+        ColumnsWithTypeAndName args;
+        args.reserve(block.columns());
+        for (size_t i = 0; i < block.columns(); ++i)
+            args.push_back(block.getByPosition(i));
+        return executeColumnar(compartment, args, num_rows, context, stop_token);
+    }
+
+private:
+    void checkSignature() const
+    {
+        auto decl = wasm_module->getExport(col_function_name);
+        WasmFunctionDeclaration expected("", col_function_name,
+            {WasmValKind::I32, WasmValKind::I32}, WasmValKind::I32);
+        checkFunctionDeclarationMatches(decl, expected);
+        // Also require clickhouse_create_buffer / clickhouse_destroy_buffer
+        checkFunctionDeclarationMatches(
+            wasm_module->getExport(WasmMemoryManagerV01::allocate_function_name),
+            WasmMemoryManagerV01::allocateFunctionDeclaration());
+        checkFunctionDeclarationMatches(
+            wasm_module->getExport(WasmMemoryManagerV01::deallocate_function_name),
+            WasmMemoryManagerV01::deallocateFunctionDeclaration());
+    }
+
+    String col_function_name;
 };
 
 std::unique_ptr<UserDefinedWebAssemblyFunction> UserDefinedWebAssemblyFunction::create(
@@ -379,6 +646,9 @@ std::unique_ptr<UserDefinedWebAssemblyFunction> UserDefinedWebAssemblyFunction::
         case WasmAbiVersion::AssemblyScript:
             return createUserDefinedWebAssemblyFunctionAssemblyScript(
                 wasm_module_, function_name_, argument_names_, arguments_, result_type_, std::move(function_settings), is_deterministic_);
+        case WasmAbiVersion::ColumnarV1:
+            return std::make_unique<UserDefinedWebAssemblyFunctionColumnarV1>(
+                wasm_module_, function_name_, argument_names_, arguments_, result_type_, std::move(function_settings), is_deterministic_);
     }
     throw Exception(
         ErrorCodes::LOGICAL_ERROR, "Unknown WebAssembly ABI version: {}", std::to_underlying(abi_type));
@@ -394,6 +664,8 @@ String toString(WasmAbiVersion abi_type)
             return "BUFFERED_V1";
         case WasmAbiVersion::AssemblyScript:
             return "ASSEMBLYSCRIPT";
+        case WasmAbiVersion::ColumnarV1:
+            return "COLUMNAR_V1";
     }
     throw Exception(
         ErrorCodes::LOGICAL_ERROR, "Unknown WebAssembly ABI version: {}", std::to_underlying(abi_type));
@@ -401,7 +673,7 @@ String toString(WasmAbiVersion abi_type)
 
 WasmAbiVersion getWasmAbiFromString(const String & str)
 {
-    for (auto abi_type : {WasmAbiVersion::RowDirect, WasmAbiVersion::BufferedV1, WasmAbiVersion::AssemblyScript})
+    for (auto abi_type : {WasmAbiVersion::RowDirect, WasmAbiVersion::BufferedV1, WasmAbiVersion::AssemblyScript, WasmAbiVersion::ColumnarV1})
         if (Poco::toUpper(str) == toString(abi_type))
             return abi_type;
 
@@ -459,6 +731,19 @@ static WebAssembly::WasmModule::Config getWasmModuleConfig(ContextPtr context, W
     return cfg;
 }
 
+static bool computePreserveConstColumns(const ContextPtr & context, const std::shared_ptr<UserDefinedWebAssemblyFunction> & udf)
+{
+    const String fmt = udf->getSettings().getValue("serialization_format").safeGet<String>();
+    StringWithMemoryTracking dummy_buf;
+    WriteBufferFromStringWithMemoryTracking dummy_writer(dummy_buf);
+    Block sample_block;
+    size_t arg_idx = 0;
+    for (const auto & arg : udf->getArguments())
+        sample_block.insert(ColumnWithTypeAndName(arg->createColumn(), arg, "arg" + std::to_string(arg_idx++)));
+    auto format = context->getOutputFormat(fmt, dummy_writer, sample_block);
+    return !format->expectMaterializedColumns() || format->supportsColumnSchema();
+}
+
 class FunctionUserDefinedWasm final : public IFunction
 {
 public:
@@ -468,6 +753,7 @@ public:
         , function_name(std::move(function_name_))
         , argument_names(user_defined_function->getArgumentNames())
         , context(std::move(context_))
+        , preserve_const_columns(computePreserveConstColumns(context, user_defined_function))
         , interrupt_source()
         , compartment_pool(
               static_cast<UInt32>(context->getSettingsRef()[Setting::webassembly_udf_max_instances]),
@@ -498,11 +784,37 @@ public:
             if (arguments[i]->equals(*expected_arguments[i]))
                 continue;
 
-            /// Allow implicit coercions: same kind, i32→i64, any int→any float, f32→f64.
-            auto actual_kind = wasmKindForDataType(arguments[i].get());
-            auto expected_kind = wasmKindForDataType(expected_arguments[i].get());
-            if (actual_kind && expected_kind && canCoerce(*actual_kind, *expected_kind))
-                continue;
+            /// When useDefaultImplementationForNulls() returns false (non-nullable return
+            /// types such as Array), CH passes Nullable-wrapped argument types.
+            /// Strip Nullable and retry the exact-match / coercion checks below — but only
+            /// for COLUMNAR_V1: its executeColumnar derives is_nullable from the actual
+            /// runtime column, so a genuinely-Nullable argument against a non-nullable
+            /// declared parameter still round-trips correctly. BUFFERED_V1's
+            /// getArgumentsBlock instead casts the column down to the declared
+            /// (non-nullable) type before serialization, which would silently drop or fail
+            /// on real NULL values, so that path must not accept this relaxation at all —
+            /// neither for an exact type match nor for a numeric coercion.
+            bool allow_nullable_relaxation
+                = dynamic_cast<const UserDefinedWebAssemblyFunctionColumnarV1 *>(user_defined_function.get()) != nullptr;
+            if (allow_nullable_relaxation)
+            {
+                const DataTypePtr & stripped = removeNullable(arguments[i]);
+                if (stripped->equals(*expected_arguments[i]))
+                    continue;
+
+                /// Allow implicit coercions: same kind, i32→i64, any int→any float, f32→f64.
+                auto actual_kind = wasmKindForDataType(stripped.get());
+                auto expected_kind = wasmKindForDataType(expected_arguments[i].get());
+                if (actual_kind && expected_kind && canCoerce(*actual_kind, *expected_kind))
+                    continue;
+            }
+            else
+            {
+                auto actual_kind = wasmKindForDataType(arguments[i].get());
+                auto expected_kind = wasmKindForDataType(expected_arguments[i].get());
+                if (actual_kind && expected_kind && canCoerce(*actual_kind, *expected_kind))
+                    continue;
+            }
 
             auto get_type_names = std::views::transform([](const auto & arg) { return arg->getName(); });
             throw Exception(
@@ -524,6 +836,14 @@ public:
 
     bool isSuitableForConstantFolding() const override { return user_defined_function->getIsDeterministic(); }
 
+    /// Don't let the framework wrap the result in Nullable when inputs are nullable —
+    /// Array/Tuple return types cannot be inside Nullable.  WASM UDFs handle null
+    /// propagation themselves via COL_IS_NULLABLE on output columns.
+    bool useDefaultImplementationForNulls() const override
+    {
+        return user_defined_function->getResultType()->canBeInsideNullable();
+    }
+
     ColumnPtr
     executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr & /* result_type */, size_t input_rows_count) const override
     {
@@ -531,6 +851,108 @@ public:
         auto * compartment_ptr = &(*compartment_entry);
         try
         {
+            // COLUMNAR_V1: bypass RowBinary batching, pass columns directly (ColumnConst stays
+            // const) — but still apply the same webassembly_udf_max_input_block_size /
+            // guest-memory-budget splitting as the buffered path below, or a single large
+            // batch can still build an oversized guest buffer.
+            if (const auto * cv1 = dynamic_cast<const UserDefinedWebAssemblyFunctionColumnarV1 *>(user_defined_function.get()))
+            {
+                auto stop_token = interrupt_source.get_token();
+                auto expected_col = user_defined_function->getResultType()->createColumn();
+                MutableColumnPtr result_column = user_defined_function->getResultType()->createColumn();
+
+                auto flush_columnar_batch = [&](size_t batch_start, size_t end_idx)
+                {
+                    if (end_idx <= batch_start)
+                        return;
+                    size_t batch_size = end_idx - batch_start;
+                    ColumnsWithTypeAndName batch_cols;
+                    batch_cols.reserve(arguments.size());
+                    for (const auto & arg : arguments)
+                        batch_cols.emplace_back(arg.column->cut(batch_start, batch_size), arg.type, arg.name);
+                    auto result = cv1->executeColumnar(compartment_ptr, batch_cols, batch_size, context, stop_token);
+                    // A guest that set COL_IS_CONST legitimately returns a ColumnConst; structureEquals
+                    // only holds between two ColumnConst instances, so compare the unwrapped nested
+                    // column against expected_col instead of rejecting every valid const result.
+                    const IColumn * result_for_check = result.get();
+                    if (const auto * result_const = typeid_cast<const ColumnConst *>(result_for_check))
+                        result_for_check = &result_const->getDataColumn();
+                    if (!result_for_check->structureEquals(*expected_col))
+                        throw Exception(ErrorCodes::WASM_ERROR,
+                            "COLUMNAR_V1: returned column structure {} does not match declared type {}",
+                            result->dumpStructure(),
+                            user_defined_function->getResultType()->getName());
+                    // A ColumnConst batch result must be materialized before it's accumulated:
+                    // ColumnConst::insertRangeFrom only bumps the row count, it doesn't copy in
+                    // the source's actual value, so concatenating a later (possibly different)
+                    // batch into a ColumnConst accumulator would silently keep repeating the
+                    // first batch's value for every row appended afterwards.
+                    result = IColumn::mutate(result->convertToFullColumnIfConst());
+                    if (result_column->empty())
+                        result_column = result->assumeMutable();
+                    else
+                        result_column->insertRangeFrom(*result, 0, result->size());
+                };
+
+                const size_t fixed_block_size = context->getSettingsRef()[Setting::webassembly_udf_max_input_block_size];
+                if (fixed_block_size > 0)
+                {
+                    for (size_t start = 0; start < input_rows_count; start += fixed_block_size)
+                        flush_columnar_batch(start, std::min(start + fixed_block_size, input_rows_count));
+                    return result_column;
+                }
+
+                const size_t wasm_linear_memory = compartment_ptr->getLinearMemorySize();
+                const size_t input_budget = wasm_linear_memory > 0 ? wasm_linear_memory / 2 : 0;
+                if (input_budget == 0)
+                {
+                    flush_columnar_batch(0, input_rows_count);
+                    return result_column;
+                }
+
+                // COLUMNAR_V1 always keeps ColumnConst on the wire (never materializes it),
+                // matching the preserve_const=true estimator behavior used for Buffers/ColumnBinary.
+                size_t total_bytes = estimateTotalSerializedSize(arguments, input_rows_count, /* preserve_const */ true);
+                if (total_bytes <= input_budget)
+                {
+                    flush_columnar_batch(0, input_rows_count);
+                    return result_column;
+                }
+
+                // Preserved ColumnConst arguments are charged once per batch; every batch
+                // this loop produces still has to pay that fixed cost, so seed running_bytes
+                // with it and fail up front if it alone can never fit. See the matching
+                // comment in execute() below.
+                size_t const_reserved_bytes = estimateTotalSerializedSize(arguments, 0, /* preserve_const */ true);
+                if (const_reserved_bytes > input_budget)
+                    throw Exception(ErrorCodes::WASM_ERROR,
+                        "WASM UDF preserved constant arguments alone require an estimated {} bytes, "
+                        "exceeding the {} byte input budget derived from the module's linear memory",
+                        const_reserved_bytes, input_budget);
+
+                size_t batch_start = 0;
+                size_t running_bytes = const_reserved_bytes;
+                for (size_t row = 0; row < input_rows_count; ++row)
+                {
+                    size_t row_bytes = estimateRowSerializedSize(arguments, row, /* preserve_const */ true);
+                    if (const_reserved_bytes + row_bytes > input_budget)
+                        throw Exception(ErrorCodes::WASM_ERROR,
+                            "WASM UDF input row {} alone requires an estimated {} bytes, exceeding the "
+                            "{} byte input budget derived from the module's linear memory; it cannot be "
+                            "split into a smaller batch",
+                            row, row_bytes, input_budget);
+                    if (row > batch_start && running_bytes + row_bytes > input_budget)
+                    {
+                        flush_columnar_batch(batch_start, row);
+                        batch_start = row;
+                        running_bytes = const_reserved_bytes;
+                    }
+                    running_bytes += row_bytes;
+                }
+                flush_columnar_batch(batch_start, input_rows_count);
+                return result_column;
+            }
+
             return execute(compartment_ptr, arguments, input_rows_count);
         }
         catch (...)
@@ -560,46 +982,479 @@ public:
     }
 
 private:
+    /// Estimate total serialized byte size of argument columns for an entire block.
+    /// Used for dynamic block splitting when webassembly_udf_max_input_block_size = 0.
+    /// preserve_const must match the same decision getArgumentsBlock/flush_batch will use:
+    /// only skip a ColumnConst's contribution when it actually stays const on the wire
+    /// (COL_IS_CONST / the Buffers format); for formats that materialize const columns
+    /// (MsgPack, RowBinary, CSV, ...) a large constant broadcast batch_size times must
+    /// count towards the estimate, or the splitter can miss a needed split.
+    /// Runs in O(1) — reads column metadata, no per-row scanning.
+    size_t estimateTotalSerializedSize(const ColumnsWithTypeAndName & arguments, size_t row_count, bool preserve_const) const
+    {
+        const auto & declared_arguments = user_defined_function->getArguments();
+        size_t total = 0;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const auto & arg = arguments[i];
+            // Size by the declared (post-cast) type, not arg.type: getArgumentsBlock casts
+            // every argument to declared_arguments[i] before serialization, so e.g. a UInt8
+            // argument cast to a declared Int32 is written as 4 bytes/row, not 1.
+            const DataTypePtr & declared_type = declared_arguments[i];
+            const IColumn * col = arg.column.get();
+            bool materialized_const = false;
+            if (const auto * const_col = typeid_cast<const ColumnConst *>(col))
+            {
+                if (preserve_const)
+                {
+                    // COL_IS_CONST still serializes one full value onto the wire (just not
+                    // once per row): a huge constant string/geometry contributes that value's
+                    // actual size here, not 0, or a large-const-plus-tiny-varying-args call
+                    // could skip the split path and still build an oversized guest buffer.
+                    const IColumn * data_col = &const_col->getDataColumn();
+                    size_t null_map_bytes = 0;
+                    if (const auto * const_null = typeid_cast<const ColumnNullable *>(data_col))
+                    {
+                        data_col = &const_null->getNestedColumn();
+                        null_map_bytes = 1; // one null byte for the single represented value
+                    }
+                    if (const auto * const_s = typeid_cast<const ColumnString *>(data_col))
+                        total += const_s->getChars().size() + null_map_bytes;
+                    else if (declared_type->isValueUnambiguouslyRepresentedInFixedSizeContiguousMemoryRegion())
+                        total += declared_type->getSizeOfValueInMemory() + null_map_bytes;
+                    else if (typeid_cast<const ColumnArray *>(data_col) || typeid_cast<const ColumnTuple *>(data_col))
+                        total += ColumnarV1::complexDataSize(*data_col, 1) + null_map_bytes;
+                    else if (const auto * const_map = typeid_cast<const ColumnMap *>(data_col))
+                        total += ColumnarV1::complexDataSize(const_map->getNestedColumn(), 1) + null_map_bytes;
+                    else if (const auto * const_lc = typeid_cast<const ColumnLowCardinality *>(data_col))
+                        // COL_IS_CONST reuses the normal COL_LOWCARD layout with 1 row (see
+                        // "COL_IS_CONST sets data for 1 row" in ColumnarV1Wire.h), so it still
+                        // carries the full header + a 1-entry dictionary + a 1-entry index —
+                        // not just the resolved value's own size.
+                        total += estimateLowCardTotalBytes(*const_lc, 1, false) + null_map_bytes;
+                    else if (const auto * const_var = typeid_cast<const ColumnVariant *>(data_col))
+                        // Same reasoning: COL_IS_CONST reuses the normal COL_VARIANT layout
+                        // with 1 row, so the alternatives' header is still present.
+                        total += estimateVariantTotalBytes(*const_var, 1, false) + null_map_bytes;
+                    else
+                        total += 256 + null_map_bytes;
+                    continue;
+                }
+                col = &const_col->getDataColumn();
+                materialized_const = true;
+            }
+            // Declared Nullable(String)/Nullable(Array)/Nullable(Tuple) arguments carry a
+            // real ColumnNullable at runtime; unwrap it so the String/Array/Tuple branches
+            // below actually match instead of silently falling to the flat 256-byte guess,
+            // and add the null map's own byte cost (1 byte/row).
+            bool is_col_nullable = false;
+            if (const auto * null_col = typeid_cast<const ColumnNullable *>(col))
+            {
+                col = &null_col->getNestedColumn();
+                is_col_nullable = true;
+            }
+            size_t null_map_bytes = is_col_nullable ? row_count : 0;
+            // row_count == 0 is not just "no data": both call sites above also call this
+            // function with row_count = 0 specifically to get the fixed reservation that
+            // applies to every batch regardless of its size — the per-batch structural
+            // overhead each argument's own wire encoding always carries (a lone sentinel
+            // offset entry, a LowCardinality/Variant header), not its real content, which
+            // scales with the actual number of rows in a given batch and is covered
+            // separately by the per-row loop (estimateRowSerializedSize) and the whole-batch
+            // check (row_count = input_rows_count) above. Getting this wrong in either
+            // direction is a real bug: charging real content here (proportional to the
+            // column's actual size, not row_count) turns ordinary non-const arguments into
+            // false "preserved constant arguments alone require ..." exceptions; omitting the
+            // structural overhead entirely (e.g. Variant's `4 + K * (4 + 40)` header) lets
+            // running_bytes under-count and send an oversized batch unsplit.
+            if (const auto * s = typeid_cast<const ColumnString *>(col))
+            {
+                size_t bytes = row_count == 0 ? 0 : s->getChars().size(); // raw bytes including null terminators
+                // Wire offsets[row_count+1] (uint64) accompany every non-const String column,
+                // whether it started that way or was just materialized from a ColumnConst.
+                size_t offset_bytes = (row_count + 1) * sizeof(uint64_t);
+                total += (materialized_const ? bytes * row_count : bytes) + offset_bytes + null_map_bytes;
+            }
+            else if (declared_type->isValueUnambiguouslyRepresentedInFixedSizeContiguousMemoryRegion())
+                total += declared_type->getSizeOfValueInMemory() * row_count + null_map_bytes;
+            else if (typeid_cast<const ColumnArray *>(col) || typeid_cast<const ColumnTuple *>(col))
+                // complexDataSize matches the exact COL_COMPLEX byte layout (uint64 offsets +
+                // nested payload); a flat 256-byte guess badly undercounts e.g. an Array(UInt64)
+                // row with thousands of elements, letting the splitter miss a needed split.
+                // At row_count == 0, complexDataSize's nested recursion still reads the real
+                // (non-row-scaled) element count, so charge just the outer sentinel offset
+                // entry instead of calling into it.
+                total += (row_count == 0 ? sizeof(uint64_t) : (materialized_const
+                    ? ColumnarV1::complexDataSize(*col, 1) * row_count
+                    : ColumnarV1::complexDataSize(*col, static_cast<uint32_t>(row_count)))) + null_map_bytes;
+            else if (const auto * map_col = typeid_cast<const ColumnMap *>(col))
+                total += (row_count == 0 ? sizeof(uint64_t) : (materialized_const
+                    ? ColumnarV1::complexDataSize(map_col->getNestedColumn(), 1) * row_count
+                    : ColumnarV1::complexDataSize(map_col->getNestedColumn(), static_cast<uint32_t>(row_count)))) + null_map_bytes;
+            else if (const auto * lc_col = typeid_cast<const ColumnLowCardinality *>(col))
+                total += estimateLowCardTotalBytes(*lc_col, row_count, materialized_const) + null_map_bytes;
+            else if (const auto * var_col = typeid_cast<const ColumnVariant *>(col))
+                total += estimateVariantTotalBytes(*var_col, row_count, materialized_const) + null_map_bytes;
+            else
+                total += 256 * row_count + null_map_bytes; // conservative fallback
+        }
+        return total;
+    }
+
+    /// Recursively estimate the serialized byte size of a single row of a COL_COMPLEX-shaped
+    /// column (Array/Tuple, possibly nested). Mirrors ColumnarV1::complexDataSize's byte
+    /// layout (uint64 offset entry per Array level, nested payload) but for one row instead
+    /// of the whole column, so a single oversized row (e.g. one 10k-element Array(UInt64))
+    /// is priced precisely instead of falling back to a flat 256-byte guess.
+    static size_t estimateComplexRowBytes(const IColumn & col, size_t row_index)
+    {
+        if (const auto * null_col = typeid_cast<const ColumnNullable *>(&col))
+            // Mirrors complexDataSize's nested-Nullable layout (u8 null_map[n] prepended, then
+            // the nested column's own complexData layout) but for one row: 1 null byte plus the
+            // nested column's per-row cost, regardless of whether this particular row is null
+            // (the nested column still has a real, if default-valued, entry at that row).
+            return 1 + estimateComplexRowBytes(null_col->getNestedColumn(), row_index);
+        if (const auto * map_col = typeid_cast<const ColumnMap *>(&col))
+            return estimateComplexRowBytes(map_col->getNestedColumn(), row_index);
+        if (const auto * lc_col = typeid_cast<const ColumnLowCardinality *>(&col))
+            // Nested LowCardinality still materializes to its resolved dictionary value on
+            // the wire (unlike top-level, which is directly encoded), so its per-row cost is
+            // that value's own size, not the compact index width.
+            return estimateComplexRowBytes(*lc_col->getDictionary().getNestedColumn(), lc_col->getIndexes().getUInt(row_index));
+        if (const auto * s = typeid_cast<const ColumnString *>(&col))
+            return s->getOffsets()[row_index] - (row_index > 0 ? s->getOffsets()[row_index - 1] : 0) + sizeof(uint64_t);
+        if (const auto * arr = typeid_cast<const ColumnArray *>(&col))
+        {
+            const auto & offs = arr->getOffsets();
+            size_t start = row_index > 0 ? offs[row_index - 1] : 0;
+            size_t end = offs[row_index];
+            size_t total = sizeof(uint64_t); // this row's own offset entry
+            const IColumn & nested = arr->getData();
+            for (size_t j = start; j < end; ++j)
+                total += estimateComplexRowBytes(nested, j);
+            return total;
+        }
+        if (const auto * tup = typeid_cast<const ColumnTuple *>(&col))
+        {
+            size_t total = 0;
+            for (const auto & field : tup->getColumns())
+                total += estimateComplexRowBytes(*field, row_index);
+            return total;
+        }
+        if (col.valuesHaveFixedSize())
+            return col.sizeOfValueIfFixed();
+        return 256; // conservative fallback
+    }
+
+    /// O(1) aggregate byte size of a whole Variant alternative sub-column (used to size that
+    /// alternative's total contribution in estimateVariantTotalBytes below without a per-row
+    /// scan). Array(...)/Tuple(...)/Map(...)/top-level LowCardinality(...) are all valid
+    /// Variant alternatives (accepted by both the validator and buildColDescriptor), so this
+    /// must mirror their real COL_COMPLEX/COL_LOWCARD wire cost, not the flat 256-byte guess —
+    /// otherwise a Variant carrying e.g. one oversized Array alternative row estimates as a few
+    /// hundred bytes and never triggers the row-wise split path.
+    static size_t estimateAggregateColumnBytes(const IColumn & col)
+    {
+        if (const auto * null_col = typeid_cast<const ColumnNullable *>(&col))
+            // Mirrors complexDataSize's nested-Nullable layout: 1 null byte per row plus the
+            // nested column's own aggregate cost. Needed because a LowCardinality(Nullable(T))
+            // dictionary is exactly this shape (see estimateLowCardTotalBytes below).
+            return col.size() + estimateAggregateColumnBytes(null_col->getNestedColumn());
+        if (const auto * s = typeid_cast<const ColumnString *>(&col))
+            return s->getChars().size() + (col.size() + 1) * sizeof(uint64_t);
+        if (const auto * map_col = typeid_cast<const ColumnMap *>(&col))
+            return ColumnarV1::complexDataSize(map_col->getNestedColumn(), static_cast<uint32_t>(col.size()));
+        if (typeid_cast<const ColumnArray *>(&col) || typeid_cast<const ColumnTuple *>(&col))
+            return ColumnarV1::complexDataSize(col, static_cast<uint32_t>(col.size()));
+        if (const auto * lc_col = typeid_cast<const ColumnLowCardinality *>(&col))
+            return estimateLowCardTotalBytes(*lc_col, col.size(), /* materialized_const */ false);
+        if (col.valuesHaveFixedSize())
+            return col.sizeOfValueIfFixed() * col.size();
+        return 256 * col.size(); // conservative fallback
+    }
+
+    /// Top-level LowCardinality is directly wire-encoded (dictionary + compact index array,
+    /// COL_LOWCARD), unlike nested LowCardinality which still materializes; this mirrors that
+    /// exact layout in O(1) instead of falling back to a flat per-row guess.
+    static size_t estimateLowCardTotalBytes(const ColumnLowCardinality & lc, size_t row_count, bool materialized_const)
+    {
+        constexpr size_t header_bytes = 4 + 4 + 40; // dict_row_count + index_elem_width/pad + embedded ColDescriptor
+        if (materialized_const)
+        {
+            // header_bytes is a fixed per-column structural cost present on the wire
+            // regardless of how many rows a given batch carries; a row_count == 0 reservation
+            // call must still charge it, but must not charge the (row-scaled) materialized
+            // value cost below.
+            if (row_count == 0)
+                return header_bytes;
+            const IColumn & dict_col = *lc.getDictionary().getNestedColumn();
+            // A materializing format expands the single constant value row_count times; the
+            // dictionary then holds just that one distinct value, and the index array is
+            // row_count entries all pointing at it.
+            return lc.getIndexes().sizeOfValueIfFixed() * row_count + estimateComplexRowBytes(dict_col, lc.getIndexes().getUInt(0)) + header_bytes;
+        }
+        // Unlike header_bytes, the dictionary is NOT a "real content that scales with
+        // row_count, correctly zero for a 0-row batch" quantity: buildColDescriptor's
+        // COL_LOWCARD branch always writes `lc.getDictionary().getNestedColumn()` — the SAME
+        // dictionary object shared across every row-range slice of this argument (cut()/split
+        // doesn't prune it down to just that batch's used values) — so every batch produced
+        // from this same LowCardinality argument pays the dictionary's full cost regardless of
+        // how many rows that particular batch has. Treating it as zero at row_count == 0 (as
+        // an earlier version of this function did) undercounted the fixed per-batch
+        // reservation for a large shared dictionary.
+        const IColumn & dict_col = *lc.getDictionary().getNestedColumn();
+        size_t dict_bytes = estimateAggregateColumnBytes(dict_col);
+        if (row_count == 0)
+            return header_bytes + dict_bytes;
+        return lc.getIndexes().sizeOfValueIfFixed() * row_count + dict_bytes + header_bytes;
+    }
+
+    /// Top-level Variant only (nested Variant is validator-rejected, structurally unreachable);
+    /// mirrors COL_VARIANT's wire layout (discriminators + row offsets + per-alternative data).
+    static size_t estimateVariantTotalBytes(const ColumnVariant & var, size_t row_count, bool materialized_const)
+    {
+        size_t num_variants = var.getNumVariants();
+        // num_variants is every declared alternative; the wire header only counts non-empty
+        // ones (k <= num_variants, see the COL_VARIANT writer in ColumnarV1Wire.h), so this is
+        // a safe upper bound rather than an exact figure.
+        size_t header_bytes = 4 + num_variants * (4 + 40); // sub_rows + embedded ColDescriptor per alternative
+        // Fixed per-column structural cost, present on the wire regardless of row count (see
+        // the matching comment in estimateTotalSerializedSize above); must still be charged at
+        // row_count == 0, but not the real (non-row-scaled) per-alternative data.
+        if (row_count == 0)
+            return header_bytes;
+        if (materialized_const)
+            // Each of the row_count materialized rows needs its own discriminator + row-offset
+            // + payload (estimateVariantRowBytes already includes all three per row).
+            return estimateVariantRowBytes(var, 0) * row_count + header_bytes;
+        size_t sub_bytes = 0;
+        for (size_t local = 0; local < num_variants; ++local)
+        {
+            const IColumn & sub = var.getVariantByLocalDiscriminator(local);
+            if (!sub.empty())
+                sub_bytes += estimateAggregateColumnBytes(sub);
+        }
+        return row_count /* discriminators */ + row_count * 4 /* row offsets */ + header_bytes + sub_bytes;
+    }
+
+    /// Precise per-row Variant cost: locate the row's active alternative and size just that
+    /// one value, rather than the flat 256-byte guess. Every row unconditionally carries a
+    /// 1-byte discriminator and a 4-byte row-offset entry on the wire (see the COL_VARIANT
+    /// writer in ColumnarV1Wire.h), even a null row, so those are never skipped.
+    static size_t estimateVariantRowBytes(const ColumnVariant & var, size_t row_index)
+    {
+        constexpr size_t control_bytes = 1 + 4; // discriminator + row-offset entry
+        auto global_discr = var.globalDiscriminatorAt(row_index);
+        if (global_discr == ColumnVariant::NULL_DISCRIMINATOR)
+            return control_bytes;
+        const IColumn & sub = var.getVariantByGlobalDiscriminator(global_discr);
+        size_t sub_row = var.getOffsets()[row_index];
+        return control_bytes + estimateComplexRowBytes(sub, sub_row);
+    }
+
+    /// Estimate the serialized byte size of a single row across all argument columns.
+    /// Used for the cumulative flush pass below: a fixed stride derived from the average
+    /// row size can still put an oversized row in the same batch as its neighbors and
+    /// blow the input budget on a skewed block (e.g. one huge string among many tiny ones).
+    size_t estimateRowSerializedSize(const ColumnsWithTypeAndName & arguments, size_t row, bool preserve_const) const
+    {
+        const auto & declared_arguments = user_defined_function->getArguments();
+        size_t total = 0;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const auto & arg = arguments[i];
+            // Size by the declared (post-cast) type; see estimateTotalSerializedSize above.
+            const DataTypePtr & declared_type = declared_arguments[i];
+            const IColumn * col = arg.column.get();
+            size_t row_index = row;
+            bool materialized_const = false;
+            if (typeid_cast<const ColumnConst *>(col))
+            {
+                if (preserve_const)
+                    continue; // fixed per-batch cost, not per-row
+                col = &typeid_cast<const ColumnConst &>(*col).getDataColumn();
+                row_index = 0; // materialized const columns only ever have row 0
+                materialized_const = true;
+            }
+            // See the matching unwrap in estimateTotalSerializedSize above.
+            bool is_col_nullable = false;
+            if (const auto * null_col = typeid_cast<const ColumnNullable *>(col))
+            {
+                col = &null_col->getNestedColumn();
+                is_col_nullable = true;
+            }
+            size_t null_map_bytes = is_col_nullable ? 1 : 0;
+            if (const auto * s = typeid_cast<const ColumnString *>(col))
+                // + sizeof(uint64_t): amortized per-row share of the wire offsets[row_count+1]
+                // array that accompanies every non-const String column; see the matching
+                // comment in estimateTotalSerializedSize above.
+                total += s->getOffsets()[row_index] - (row_index > 0 ? s->getOffsets()[row_index - 1] : 0) + sizeof(uint64_t) + null_map_bytes;
+            else if (declared_type->isValueUnambiguouslyRepresentedInFixedSizeContiguousMemoryRegion())
+                total += declared_type->getSizeOfValueInMemory() + null_map_bytes;
+            else if (typeid_cast<const ColumnArray *>(col) || typeid_cast<const ColumnTuple *>(col)
+                    || typeid_cast<const ColumnMap *>(col))
+                total += estimateComplexRowBytes(*col, row_index) + null_map_bytes;
+            else if (const auto * lc_col = typeid_cast<const ColumnLowCardinality *>(col))
+            {
+                if (materialized_const)
+                    // No dictionary/index concept on this wire (RowBinary/MsgPack/CSV/...):
+                    // the resolved value is broadcast in full on every row, matching what
+                    // estimateComplexRowBytes already computes for the nested-materialized case.
+                    total += estimateComplexRowBytes(*lc_col, row_index) + null_map_bytes;
+                else
+                    // Top-level direct COL_LOWCARD encoding: the dictionary's (potentially
+                    // large) cost is already reserved once per batch via
+                    // estimateLowCardTotalBytes (see estimateTotalSerializedSize above), so
+                    // this row's only genuine marginal cost is its compact index entry —
+                    // charging the resolved value's full size here too would double-count the
+                    // dictionary and split far more aggressively than the real wire cost needs.
+                    total += lc_col->getIndexes().sizeOfValueIfFixed() + null_map_bytes;
+            }
+            else if (const auto * var_col = typeid_cast<const ColumnVariant *>(col))
+                total += estimateVariantRowBytes(*var_col, row_index) + null_map_bytes;
+            else
+                total += 256 + null_map_bytes; // conservative fallback
+        }
+        return total;
+    }
+
     ColumnPtr execute(WebAssembly::WasmCompartment * compartment, const ColumnsWithTypeAndName & arguments, size_t input_rows_count) const
     {
         MutableColumnPtr result_column = user_defined_function->getResultType()->createColumn();
-        size_t block_size = context->getSettingsRef()[Setting::webassembly_udf_max_input_block_size];
-        if (block_size == 0)
-            block_size = input_rows_count;
 
-        for (size_t start_idx = 0; start_idx < input_rows_count; start_idx += block_size)
+        const size_t fixed_block_size = context->getSettingsRef()[Setting::webassembly_udf_max_input_block_size];
+
+        // When no explicit block size is given, split input dynamically: estimate the total
+        // serialized size once (O(1)) and split only if it would exceed 50% of the WASM
+        // module's actual linear memory. Using actual memory (not the CH-side limit)
+        // prevents OOM when a constant large geometry is materialized N times in the buffer.
+        const size_t wasm_linear_memory = compartment->getLinearMemorySize();
+        const size_t input_budget = (fixed_block_size == 0 && wasm_linear_memory > 0)
+            ? wasm_linear_memory / 2  // 50% for input, leave room for GEOS heap
+            : 0;
+
+        size_t batch_start = 0;
+
+        // Only formats that neither expect materialized columns nor support column-schema
+        // output actually keep ColumnConst compact on the wire (e.g. ColumnBinary's
+        // COL_IS_CONST); Buffers goes through NativeWriter::writeData, which unconditionally
+        // calls convertToFullColumnIfConst() before writing, so it must NOT be treated as
+        // const-preserving here despite exposing a native serialization format. Drive this off
+        // the same format-capability check the constructor already computed
+        // (computePreserveConstColumns) rather than hardcoding format names, so the splitter's
+        // size estimate always matches what the serializer actually does.
+        const bool preserve_const = preserve_const_columns;
+
+        auto flush_batch = [&](size_t end_idx)
         {
-            size_t current_block_size = std::min(block_size, input_rows_count - start_idx);
-            auto current_input_block = getArgumentsBlock(arguments, start_idx, current_block_size);
+            if (end_idx <= batch_start)
+                return;
+            size_t batch_size = end_idx - batch_start;
+            auto block = getArgumentsBlock(arguments, batch_start, batch_size, preserve_const);
             auto stop_token = interrupt_source.get_token();
-            auto current_column = user_defined_function->executeOnBlock(compartment, current_input_block, context, current_block_size, stop_token);
+            auto col = user_defined_function->executeOnBlock(compartment, block, context, batch_size, stop_token);
 
-            if (!result_column->structureEquals(*current_column))
+            // Under BUFFERED_V1 + ColumnBinary (preserve_const), a guest may legitimately
+            // return COL_IS_CONST, which ColumnBinaryInputFormat decodes as a ColumnConst;
+            // structureEquals only holds between two ColumnConst instances, so compare the
+            // unwrapped nested column against result_column instead of rejecting every valid
+            // const result. See the matching fix in flush_columnar_batch above.
+            const IColumn * col_for_check = col.get();
+            if (const auto * col_const = typeid_cast<const ColumnConst *>(col_for_check))
+                col_for_check = &col_const->getDataColumn();
+            if (!result_column->structureEquals(*col_for_check))
                 throw Exception(
                     ErrorCodes::WASM_ERROR,
                     "Different column types in result blocks: {} and {}",
                     result_column->dumpStructure(),
-                    current_column->dumpStructure());
+                    col->dumpStructure());
 
+            // A ColumnConst batch result must be materialized before it's accumulated:
+            // ColumnConst::insertRangeFrom only bumps the row count, it doesn't copy in the
+            // source's actual value, so concatenating a later (possibly different) batch into a
+            // ColumnConst accumulator would silently keep repeating the first batch's value for
+            // every row appended afterwards.
+            col = IColumn::mutate(col->convertToFullColumnIfConst());
             if (result_column->empty())
-                result_column = std::move(current_column);
+                result_column = col->assumeMutable();
             else
-                result_column->insertRangeFrom(*current_column, 0, current_column->size());
+                result_column->insertRangeFrom(*col, 0, col->size());
+
+            batch_start = end_idx;
+        };
+
+        if (input_budget > 0)
+        {
+            // O(1) block-level check: only scan per-row when splits are actually needed.
+            // The common case (block fits in budget) pays zero per-row overhead.
+            size_t total_bytes = estimateTotalSerializedSize(arguments, input_rows_count, preserve_const);
+            if (total_bytes > input_budget)
+            {
+                // Preserved ColumnConst arguments are charged once per batch (not per
+                // row) by estimateTotalSerializedSize; calling it with row_count=0 zeroes
+                // out every per-row-scaled term and leaves just that fixed reserved cost.
+                // Every batch this loop produces still has to pay it, so seed running_bytes
+                // with it (and fail up front if it alone can never fit), or a batch of many
+                // tiny rows could still exceed input_budget by the preserved const's size.
+                size_t const_reserved_bytes = estimateTotalSerializedSize(arguments, 0, preserve_const);
+                if (const_reserved_bytes > input_budget)
+                    throw Exception(ErrorCodes::WASM_ERROR,
+                        "WASM UDF preserved constant arguments alone require an estimated {} bytes, "
+                        "exceeding the {} byte input budget derived from the module's linear memory",
+                        const_reserved_bytes, input_budget);
+
+                // Cumulative per-row pass: flush before the next row would cross the
+                // budget. A fixed stride derived from the average row size cannot bound
+                // a skewed block (e.g. one huge string among many tiny ones) — the
+                // oversized row would still land in a batch together with its neighbors.
+                size_t running_bytes = const_reserved_bytes;
+                for (size_t row = 0; row < input_rows_count; ++row)
+                {
+                    size_t row_bytes = estimateRowSerializedSize(arguments, row, preserve_const);
+                    if (const_reserved_bytes + row_bytes > input_budget)
+                        throw Exception(ErrorCodes::WASM_ERROR,
+                            "WASM UDF input row {} alone requires an estimated {} bytes, exceeding the "
+                            "{} byte input budget derived from the module's linear memory; it cannot be "
+                            "split into a smaller batch",
+                            row, row_bytes, input_budget);
+                    if (row > batch_start && running_bytes + row_bytes > input_budget)
+                    {
+                        flush_batch(row);
+                        running_bytes = const_reserved_bytes;
+                    }
+                    running_bytes += row_bytes;
+                }
+            }
         }
+        else if (fixed_block_size > 0)
+        {
+            for (size_t row = fixed_block_size; row < input_rows_count; row += fixed_block_size)
+                flush_batch(row);
+        }
+
+        flush_batch(input_rows_count);
         return result_column;
     }
 
-    Block getArgumentsBlock(const ColumnsWithTypeAndName & arguments, size_t start_idx, size_t length) const
+    Block getArgumentsBlock(const ColumnsWithTypeAndName & arguments, size_t start_idx, size_t length, bool preserve_const) const
     {
         const auto & declared_arguments = user_defined_function->getArguments();
         Block arguments_block;
         for (size_t i = 0; i < arguments.size(); ++i)
         {
-            ColumnPtr column = arguments[i].column->convertToFullColumnIfConst()->cut(start_idx, length);
+            ColumnPtr column = arguments[i].column;
+            if (!preserve_const)
+                column = column->convertToFullColumnIfConst();
+            column = column->cut(start_idx, length);
             String column_name = i < argument_names.size() && !argument_names[i].empty() ? argument_names[i] : arguments[i].name;
             /// Cast to the declared type so serialization uses the correct width.
             /// Without this, e.g. Int8 passed to an Int32 parameter would be serialized
             /// as 1 byte by RowBinary instead of 4, causing the WASM module to read garbage.
+            /// ColumnBinary's descriptor only encodes a coarse width class (COL_FIXED8/16/32/64),
+            /// not exact signedness — a UInt8(255) and an Int8(-1) both serialize to the same
+            /// single 0xff byte, so a guest reading a declared Int32 has no way to tell them
+            /// apart. Always cast here regardless of format until the wire format carries
+            /// real logical type/signedness information.
             const DataTypePtr & declared_type = declared_arguments[i];
             if (!arguments[i].type->equals(*declared_type))
                 column = castColumn(ColumnWithTypeAndName(column, arguments[i].type, column_name), declared_type);
@@ -613,6 +1468,7 @@ private:
     String function_name;
     Strings argument_names;
     ContextPtr context;
+    bool preserve_const_columns;
 
     mutable StopSource interrupt_source;
     mutable WasmCompartmentPool compartment_pool;
@@ -823,7 +1679,7 @@ struct WebAssemblyFunctionSettingsConstraits : public IHints<>
 
     const UnorderedMapWithMemoryTracking<String, SettingDefinition> settings_def = {
         /// Serialization format for input/output data for ABI what uses serialization
-        {"serialization_format", SettingStringFromSet{{"MsgPack", "JSONEachRow", "CSV", "TSV", "TSVRaw", "RowBinary", "Buffers"}}.withDefault("MsgPack")},
+        {"serialization_format", SettingStringFromSet{{"MsgPack", "JSONEachRow", "CSV", "TSV", "TSVRaw", "RowBinary", "Buffers", "ColumnBinary"}}.withDefault("MsgPack")},
         {"webassembly_udf_enable_fuel", SettingBool{}.withDefault(true)},
     };
 
