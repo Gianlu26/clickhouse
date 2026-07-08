@@ -53,24 +53,36 @@ void IObjectStorageIteratorAsync::nextBatch()
 
     try
     {
-        chassert(outcome_future.valid());
-        BatchAndHasNext result = outcome_future.get();
-
-        current_batch = std::move(result.batch);
-        current_batch_iterator = current_batch.begin();
-
-        if (current_batch.empty())
+        /// A single listing request may legitimately return an empty page together with a
+        /// continuation token (e.g. Azure Blob Storage returns fewer/zero results and a
+        /// NextMarker when a listing crosses an internal partition boundary). In that case
+        /// we must keep following the token instead of treating the empty page as the end of
+        /// the listing, otherwise objects that live on a subsequent page are silently skipped.
+        while (true)
         {
-            is_finished = true;
-            has_next_batch = false;
-        }
-        else
-        {
-            accumulated_size.fetch_add(current_batch.size(), std::memory_order_relaxed);
+            chassert(outcome_future.valid());
+            BatchAndHasNext result = outcome_future.get();
 
+            current_batch = std::move(result.batch);
+            current_batch_iterator = current_batch.begin();
             has_next_batch = result.has_next;
+
             if (has_next_batch)
                 outcome_future = scheduleBatch();
+
+            if (!current_batch.empty())
+            {
+                accumulated_size.fetch_add(current_batch.size(), std::memory_order_relaxed);
+                break;
+            }
+
+            /// Empty page and no more pages -> the listing is genuinely finished.
+            if (!has_next_batch)
+            {
+                is_finished = true;
+                break;
+            }
+            /// Empty page but there are more pages -> follow the continuation token.
         }
     }
     catch (...)
