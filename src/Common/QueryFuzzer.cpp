@@ -1,5 +1,7 @@
 #include <Common/QueryFuzzer.h>
 
+#include <Core/Settings.h>
+
 #include <DataTypes/DataTypeAggregateFunction.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeDateTime.h>
@@ -136,6 +138,32 @@ void setAsteriskLikeMatcher(Matcher & matcher, Rng & rng, bool as_like = true)
     matcher.format_as_asterisk_like = as_like;
     matcher.asterisk_like_case_insensitive = case_insensitive;
     matcher.asterisk_like_pattern = pattern;
+}
+
+/// Storage/table-engine timeout settings that must NOT be fuzzed: a timeout/sleep blown up huge
+/// blocks the server for minutes and trips a false hung-check. Query-level and MergeTree settings
+/// are pinned via profile constraints in `limit-recursion-settings.xml` (installed by both the
+/// AST fuzzer and the stress test) instead; only these, which have no profile-constraint
+/// mechanism, are handled here. Aliases are resolved before the lookup.
+bool isEngineTimeDurationSetting(const String & name)
+{
+    static const std::unordered_set<String> time_duration_settings = {
+        /// MySQL (connect_timeout shares the core name)
+        "connect_timeout", "connection_wait_timeout", "read_write_timeout",
+        "command_read_timeout", "command_write_timeout", "command_termination_timeout",  /// Executable
+        "kafka_poll_timeout_ms", "kafka_consumer_acquire_timeout_ms", "kafka_flush_interval_ms",
+        "kafka_consumer_reschedule_ms",
+        "nats_flush_interval_ms", "nats_reconnect_wait",
+        "rabbitmq_empty_queue_backoff_start_ms", "rabbitmq_empty_queue_backoff_end_ms",
+        "rabbitmq_empty_queue_backoff_step_ms",
+        "poll_timeout_ms", "polling_min_timeout_ms", "polling_max_timeout_ms", "polling_backoff_ms",  /// ObjectStorageQueue
+        "poll_directory_watch_events_backoff_init", "poll_directory_watch_events_backoff_max",  /// FileLog
+        "transaction_timeout_ms",
+        /// Distributed engine settings
+        "max_delay_to_insert", "background_insert_sleep_time_ms", "background_insert_max_sleep_time_ms",
+        "monitor_sleep_time_ms", "monitor_max_sleep_time_ms",
+    };
+    return time_duration_settings.contains(String(Settings::resolveName(name)));
 }
 
 }
@@ -637,6 +665,15 @@ Field QueryFuzzer::fuzzField(Field field)
     }
 
     return field;
+}
+
+void QueryFuzzer::fuzzSettingValue(const String & name, Field & value)
+{
+    /// Leave time-duration settings untouched so the fuzzer cannot turn a timeout/sleep/interval
+    /// into a multi-minute server hang (see isEngineTimeDurationSetting).
+    if (isEngineTimeDurationSetting(name))
+        return;
+    value = fuzzField(value);
 }
 
 ASTPtr QueryFuzzer::getRandomColumnLike()
@@ -1346,7 +1383,7 @@ void QueryFuzzer::fuzzCreateQuery(ASTCreateQuery & create)
         {
             for (auto & change : create.dictionary->dict_settings->changes)
                 if (fuzz_rand() % 5 == 0)
-                    change.value = fuzzField(change.value);
+                    fuzzSettingValue(change.name, change.value);
         }
     }
 
@@ -4681,7 +4718,7 @@ void QueryFuzzer::fuzz(ASTPtr & ast)
         /// Fuzz existing setting values
         for (auto & c : set->changes)
             if (fuzz_rand() % 50 == 0)
-                c.value = fuzzField(c.value);
+                fuzzSettingValue(c.name, c.value);
     }
     else if (auto * param = typeid_cast<ASTQueryParameter *>(ast.get()))
     {
@@ -4883,7 +4920,7 @@ void QueryFuzzer::fuzz(ASTPtr & ast)
                     if (auto * aset = alter_cmd->settings_changes->as<ASTSetQuery>())
                         for (auto & c : aset->changes)
                             if (fuzz_rand() % 50 == 0)
-                                c.value = fuzzField(c.value);
+                                fuzzSettingValue(c.name, c.value);
                 break;
             case ASTAlterCommand::RESET_SETTING:
                 /// Occasionally drop a setting name from the reset list
@@ -5603,7 +5640,7 @@ void QueryFuzzer::fuzz(ASTPtr & ast)
             create_nc->if_not_exists = !create_nc->if_not_exists;
         for (auto & change : create_nc->changes)
             if (fuzz_rand() % 5 == 0)
-                change.value = fuzzField(change.value);
+                fuzzSettingValue(change.name, change.value);
     }
     else if (auto * alter_nc = typeid_cast<ASTAlterNamedCollectionQuery *>(ast.get()))
     {
@@ -5611,7 +5648,7 @@ void QueryFuzzer::fuzz(ASTPtr & ast)
             alter_nc->if_exists = !alter_nc->if_exists;
         for (auto & change : alter_nc->changes)
             if (fuzz_rand() % 5 == 0)
-                change.value = fuzzField(change.value);
+                fuzzSettingValue(change.name, change.value);
     }
     else if (auto * drop_nc = typeid_cast<ASTDropNamedCollectionQuery *>(ast.get()))
     {

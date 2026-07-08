@@ -223,6 +223,9 @@ private:
     // Various helper functions follow, normally you shouldn't have to call them.
     Field getRandomField(int type);
     Field fuzzField(Field field);
+    /// Fuzz a setting's value, unless `name` is a time-duration setting (see
+    /// `isTimeDurationSetting` in the .cpp) whose fuzzed value would hang the server.
+    void fuzzSettingValue(const String & name, Field & value);
     ASTPtr getRandomColumnLike();
     /// Builds a fuzzed asterisk/matcher (`*`, `* LIKE/ILIKE '<pattern>'`, `table.*`, `COLUMNS(...)`),
     /// optionally with column transformers, exercising the parser path added in
