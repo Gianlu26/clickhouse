@@ -1,12 +1,8 @@
 #include <sys/mman.h>
-#include <cerrno>
 #include <Poco/Environment.h>
-#include <base/errnoToString.h>
 #include <Common/Exception.h>
 #include <Common/ErrnoException.h>
-#include <Common/Logger.h>
 #include <Common/VersionNumber.h>
-#include <Common/logger_useful.h>
 #include <Common/memory.h>
 
 #ifdef OS_LINUX
@@ -64,42 +60,4 @@ void memoryGuardRemove(void *addr, size_t len)
         if (mprotect(addr, len, PROT_READ|PROT_WRITE))
             throw DB::ErrnoException(DB::ErrorCodes::SYSTEM_ERROR, "Cannot mprotect(PROT_READ|PROT_WRITE)");
     }
-}
-
-bool memoryGuardRemoveNoThrow(void *addr, size_t len) noexcept
-{
-    const char * syscall_name = nullptr;
-    int ret = 0;
-#ifdef OS_LINUX
-    if (supports_guard_pages)
-    {
-        syscall_name = "madvise(MADV_GUARD_REMOVE)";
-        ret = madvise(addr, len, MADV_GUARD_REMOVE);
-    }
-    else
-#endif
-    {
-        syscall_name = "mprotect(PROT_READ|PROT_WRITE)";
-        ret = mprotect(addr, len, PROT_READ|PROT_WRITE);
-    }
-
-    if (ret == 0)
-        return true;
-
-    /// Callers run on no-throw teardown paths and leak the stack rather than terminate, so this
-    /// log is the only trace tying later address-space growth back to the failing syscall.
-    /// LOG_ERROR may allocate, so any throw is swallowed to preserve the no-throw contract.
-    const int saved_errno = errno;
-    try
-    {
-        LOG_ERROR(
-            getLogger("MemoryGuard"),
-            "Cannot remove guard page via {} at {} (len {}): {}. Stack will be leaked.",
-            syscall_name, addr, len, errnoToString(saved_errno));
-    }
-    catch (...) // NOLINT(bugprone-empty-catch)
-    {
-        /// Ok: the failure was already logged above; swallow to preserve the noexcept contract.
-    }
-    return false;
 }

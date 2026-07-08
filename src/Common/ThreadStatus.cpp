@@ -20,6 +20,11 @@
 #include <csignal>
 #include <sys/mman.h>
 
+/// Required for older Darwin builds, that lack definition of MAP_ANONYMOUS
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+
 
 namespace DB
 {
@@ -61,12 +66,20 @@ struct ThreadStack
     ThreadStack()
     {
         auto page_size = getPageSize();
-        data = aligned_alloc(page_size, getSize());
-        if (!data)
-            throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate ThreadStack");
-
         if constexpr (guardPagesEnabled())
         {
+            /// Map the guarded stack as its own anonymous region rather than
+            /// aligned_alloc()+mprotect() on the shared malloc arena. An mprotect(PROT_NONE)
+            /// guard splits the arena's VMA, and restoring the page at ~ThreadStack() can fail
+            /// with ENOMEM once vm.max_map_count is reached; a destructor must not throw.
+            /// munmap() of the whole region does not grow the VMA count, so teardown cannot fail.
+            data = ::mmap(nullptr, getSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (data == MAP_FAILED)
+            {
+                data = nullptr;
+                throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot mmap ThreadStack");
+            }
+
             try
             {
                 /// Since the stack grows downward, we need to protect the first page
@@ -74,20 +87,26 @@ struct ThreadStack
             }
             catch (...)
             {
-                free(data);
+                ::munmap(data, getSize());
                 throw;
             }
+        }
+        else
+        {
+            data = aligned_alloc(page_size, getSize());
+            if (!data)
+                throw ErrnoException(ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate ThreadStack");
         }
     }
     ~ThreadStack()
     {
         if constexpr (guardPagesEnabled())
         {
-            /// A destructor must not throw. If the guard page cannot be lifted the page is
-            /// still PROT_NONE, so returning it to the allocator would risk a later fault --
-            /// leak this stack instead. See FiberStack::deallocate for the same reasoning.
-            if (!memoryGuardRemoveNoThrow(data, getPageSize()))
-                return;
+            /// The guarded stack (including its guard page) was mmap()'d as one region; a single
+            /// munmap() lifts the guard and frees it at once. munmap() of the whole mapping does
+            /// not grow the VMA count, so it cannot fail with ENOMEM the way mprotect() could.
+            ::munmap(data, getSize());
+            return;
         }
 
         free(data);

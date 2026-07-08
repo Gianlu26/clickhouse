@@ -1,39 +1,41 @@
 #include <gtest/gtest.h>
 
-#include <cstdlib>
+#include <sys/mman.h>
 #include <base/getPageSize.h>
 #include <Common/memory.h>
 
-/// memoryGuardRemoveNoThrow is used on no-throw teardown paths (FiberStack::deallocate,
-/// ~ThreadStack). A throw there escapes the boost fiber / destructor noexcept boundary and
-/// aborts the server with std::terminate (STID 3392-5951: mprotect ENOMEM under VMA pressure
-/// on the hedged-connections / distributed_index_analysis path). It must never throw and must
-/// report success/failure via its return value.
+/// FiberStack::deallocate() and ~ThreadStack() run on boost's noexcept fiber-teardown path and
+/// on a destructor. Guarded stacks are mmap()'d as one region and torn down with a single
+/// munmap(), so teardown does not touch the VMA count and cannot fail with the ENOMEM that
+/// mprotect()-restore hit under vm.max_map_count pressure (STID 3392-5951, hedged-connections /
+/// distributed_index_analysis). This exercises the same install-then-munmap lifecycle.
 
-TEST(MemoryGuard, RemoveNoThrowSucceedsOnGuardedPage)
+/// The guard page can be installed on an mmap()'d region and the whole region freed by a single
+/// munmap(), matching FiberStack/ThreadStack: no separate guard-remove syscall is needed.
+TEST(MemoryGuard, InstallThenMunmapWholeRegion)
 {
     const size_t page_size = getPageSize();
-    void * data = ::aligned_alloc(page_size, page_size);
-    ASSERT_NE(data, nullptr);
+    const size_t num_bytes = 2 * page_size; /// guard page + one usable page
 
-    memoryGuardInstall(data, page_size);
-    EXPECT_TRUE(memoryGuardRemoveNoThrow(data, page_size));
+    void * data = ::mmap(nullptr, num_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(data, MAP_FAILED);
 
-    ::free(data);
+    EXPECT_NO_THROW(memoryGuardInstall(data, page_size));
+
+    /// Teardown on the real paths is exactly this single call; it must not fail.
+    EXPECT_EQ(::munmap(data, num_bytes), 0);
 }
 
-TEST(MemoryGuard, RemoveOnBogusAddressThrowsButNoThrowVariantDoesNot)
+/// memoryGuardRemove() still exists (used only on non-teardown paths) and still throws on a
+/// failing syscall; verify it round-trips on a properly guarded page.
+TEST(MemoryGuard, InstallAndRemoveRoundTrip)
 {
-    /// A page-aligned but unmapped address makes the guard-remove syscall fail. This is the
-    /// same failure shape as the ENOMEM seen in CI. Both directions:
-    ///   - the throwing variant propagates (pre-fix this escaped ~Fiber's noexcept -> terminate)
-    ///   - the no-throw variant reports failure via its return value and never propagates
-    void * bogus = reinterpret_cast<void *>(static_cast<uintptr_t>(getPageSize()));
     const size_t page_size = getPageSize();
+    void * data = ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(data, MAP_FAILED);
 
-    EXPECT_ANY_THROW(memoryGuardRemove(bogus, page_size));
+    EXPECT_NO_THROW(memoryGuardInstall(data, page_size));
+    EXPECT_NO_THROW(memoryGuardRemove(data, page_size));
 
-    bool removed = true;
-    EXPECT_NO_THROW({ removed = memoryGuardRemoveNoThrow(bogus, page_size); });
-    EXPECT_FALSE(removed);
+    EXPECT_EQ(::munmap(data, page_size), 0);
 }

@@ -53,13 +53,20 @@ boost::context::stack_context FiberStack::allocate() const
         num_pages += 1;
 
     size_t num_bytes = num_pages * page_size;
-    void * data = ::aligned_alloc(page_size, num_bytes);
 
-    if (!data)
-        throw DB::ErrnoException(DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate FiberStack");
-
+    void * data = nullptr;
     if constexpr (guardPagesEnabled())
     {
+        /// Map the guarded stack as its own anonymous region (as boost's
+        /// protected_fixedsize_stack does) rather than aligned_alloc()+mprotect() on the shared
+        /// malloc arena. An mprotect(PROT_NONE) guard splits the arena's VMA, and restoring the
+        /// page at teardown can fail with ENOMEM once vm.max_map_count is reached. munmap() of
+        /// the whole region at deallocate() never grows the VMA count, so teardown is inherently
+        /// no-throw and cannot leave a stale PROT_NONE hole behind.
+        data = ::mmap(nullptr, num_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (data == MAP_FAILED)
+            throw DB::ErrnoException(DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot mmap FiberStack");
+
         /// TODO: make reports on illegal guard page access more clear.
         /// Currently we will see segfault and almost random stacktrace.
         try
@@ -68,9 +75,15 @@ boost::context::stack_context FiberStack::allocate() const
         }
         catch (...)
         {
-            ::free(data);
+            ::munmap(data, num_bytes);
             throw;
         }
+    }
+    else
+    {
+        data = ::aligned_alloc(page_size, num_bytes);
+        if (!data)
+            throw DB::ErrnoException(DB::ErrorCodes::CANNOT_ALLOCATE_MEMORY, "Cannot allocate FiberStack");
     }
 
     boost::context::stack_context sctx;
@@ -91,12 +104,12 @@ void FiberStack::deallocate(boost::context::stack_context & sctx) const
 
     if constexpr (guardPagesEnabled())
     {
-        /// deallocate() runs on boost's noexcept fiber-teardown path (~Fiber); a throw here
-        /// escapes as std::terminate. If the guard page cannot be lifted (e.g. mprotect
-        /// ENOMEM under VMA-map-count pressure) the page is still PROT_NONE, so returning it
-        /// to the allocator would risk a later fault -- leak this one stack instead.
-        if (!memoryGuardRemoveNoThrow(data, page_size))
-            return;
+        /// The guarded stack (including its guard page) was mmap()'d as one region, so a single
+        /// munmap() lifts the guard and frees the stack at once. This runs on boost's noexcept
+        /// fiber-teardown path; unlike mprotect(), munmap() of the whole mapping does not grow
+        /// the VMA count and so cannot fail with ENOMEM under vm.max_map_count pressure.
+        ::munmap(data, sctx.size);
+        return;
     }
 
     ::free(data);
