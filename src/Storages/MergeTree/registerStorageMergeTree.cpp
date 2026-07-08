@@ -2411,6 +2411,12 @@ EXPLAIN indexes = 1 SELECT count() FROM test_stats WHERE value > 5000;
 
     Syntax: `uniq`
 
+- `Uniq_V2`
+
+    Similar to `uniq` but internally uses a three-phase cardinality estimator (exact small-value set → hash set → HyperLogLog) equivalent to `uniqCombined64(12)`. Provides a distinct-value estimate for numeric types, `String`, and `FixedString` (including `Nullable` and `LowCardinality` wrappers) and consumes less memory and can be built faster.
+
+    Syntax: `Uniq_V2`
+
 - `CountMin`
 
     :::warning
@@ -2423,21 +2429,23 @@ EXPLAIN indexes = 1 SELECT count() FROM test_stats WHERE value > 5000;
 
 ### Supported data types {#supported-data-types}
 
-|           | (U)Int*, Float*, Decimal(*), Date*, Boolean, Enum* | String or FixedString |
-|-----------|----------------------------------------------------|-----------------------|
-| CountMin  | ✔                                                  | ✔                     |
-| MinMax    | ✔                                                  | ✗                     |
-| TDigest   | ✔                                                  | ✗                     |
-| Uniq      | ✔                                                  | ✔                     |
+|               | (U)Int*, Float*, Decimal(*), Date*, Boolean, Enum* | String or FixedString |
+|---------------|----------------------------------------------------|-----------------------|
+| CountMin      | ✔                                                  | ✔                     |
+| MinMax        | ✔                                                  | ✗                     |
+| TDigest       | ✔                                                  | ✗                     |
+| Uniq          | ✔                                                  | ✔                     |
+| Uniq_v2  | ✔                                                  | ✔                     |
 
 ### Supported operations {#supported-operations}
 
-|           | Equality filters (==) | Range filters (`>, >=, <, <=`) |
-|-----------|-----------------------|------------------------------|
-| CountMin  | ✔                     | ✗                            |
-| MinMax    | ✗                     | ✔                            |
-| TDigest   | ✗                     | ✔                            |
-| Uniq      | ✔                     | ✗                            |
+|               | Equality filters (==) | Range filters (`>, >=, <, <=`) |
+|---------------|-----------------------|--------------------------------|
+| CountMin      | ✔                     | ✗                              |
+| MinMax        | ✗                     | ✔                              |
+| TDigest       | ✗                     | ✔                              |
+| Uniq          | ✔                     | ✗                              |
+| Uniq_v2  | ✔                     | ✗                              |
 
 ## Column-level settings {#column-level-settings}
 
